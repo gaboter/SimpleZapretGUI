@@ -51,7 +51,7 @@ def migrate_legacy() -> bool:
         winutil.service_stop(SERVICE_NAME)
         winutil.service_delete(SERVICE_NAME)
     # winws, запущенный из старой копии, держит её файлы — завершаем
-    for p in winutil.find_processes("winws.exe"):
+    for p in winutil.find_winws():
         if old_s in (p.exe or "").lower() and winutil.psutil:
             try:
                 winutil.psutil.Process(p.pid).kill()

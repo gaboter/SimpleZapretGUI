@@ -47,6 +47,7 @@ class Controller(QObject):
         self.status: Status = Status()
         self.health: dict = {}
         self.latest_version = ""
+        self.latest_app = None              # AppRelease, если вышла новая версия SimpleZapretGUI
         self._busy = ""
         self._status_lock = threading.Lock()
         self._errors: list[str] = []
@@ -463,11 +464,10 @@ class Controller(QObject):
 
         def done(rel):
             if rel and selfupdate.is_newer(rel.version):
-                if silent and rel.version == self.settings.get("skipped_app_version"):
-                    log.info(f"Доступна SimpleZapretGUI {rel.version} (отложено пользователем)")
-                else:
-                    log.warn(f"Доступна новая версия SimpleZapretGUI {rel.version} (у вас {APP_VERSION})")
-                    self.app_update_available.emit(rel)
+                # предложение обновиться всегда видно в главном окне (маленькая плашка и значок внизу)
+                self.latest_app = rel
+                log.warn(f"Доступна новая версия SimpleZapretGUI {rel.version} (у вас {APP_VERSION})")
+                self.app_update_available.emit(rel)
             elif not silent:
                 log.ok(f"SimpleZapretGUI {APP_VERSION} — последняя версия")
             if finished:

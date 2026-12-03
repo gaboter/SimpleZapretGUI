@@ -11,6 +11,8 @@ from ..widgets import (CardGrid, Dot, Segmented, StrategyCombo, Switch, button, 
 
 STATE_RU = {"RUNNING": "работает", "STOPPED": "остановлена", "STOP_PENDING": "зависла при остановке",
             "START_PENDING": "запускается", "": "не установлена"}
+YT_MODE_RU = {"disabled": "Выключен", "ws-disorder": "ws-disorder (по умолчанию)",
+              "ws-disorder2": "ws-disorder2", "ws-fake": "ws-fake"}
 
 
 def section(title: str, hint: str = ""):
@@ -79,6 +81,18 @@ class ServicePage(QWidget):
         l.addWidget(flow(self.gf_mode))
         l.addLayout(hbox(label("TCP:", "muted"), self.gf_tcp, label("UDP:", "muted"), self.gf_udp))
         l.addLayout(hbox(label("Пример: 1024-1934,1936-65535", "faint"), None, gf_apply))
+        grid.add(c)
+
+        # --- YouTube WS (только zapret 2.x)
+        c, l = section("YouTube WS", "Отдельный приём для загрузки видео (googlevideo): чаще чинит "
+                                     "прогрузку ценой скорости. Есть только в zapret 2.x.")
+        self.yt_card = c
+        self.yt_mode = QComboBox()
+        self.yt_mode.setMinimumWidth(220)
+        self.yt_mode.activated.connect(lambda _: self._set_youtube_ws())
+        l.addLayout(hbox(label("Режим", "muted"), None, self.yt_mode))
+        l.addWidget(label("При включённом режиме автотест может неверно показывать YouTubeVideoRedirect — "
+                          "проверяйте видео по факту.", "faint", wrap=True))
         grid.add(c)
 
         # --- IPSet
@@ -154,6 +168,14 @@ class ServicePage(QWidget):
         self.gf_mode.set_value(gf["mode"])
         self.gf_tcp.setText(gf["tcp"])
         self.gf_udp.setText(gf["udp"])
+        self.yt_card.setVisible(z.engine == 2)
+        if z.engine == 2:
+            self.yt_mode.blockSignals(True)
+            self.yt_mode.clear()
+            for m in z.youtube_ws_modes():
+                self.yt_mode.addItem(YT_MODE_RU.get(m, m), m)
+            self.yt_mode.setCurrentIndex(max(0, self.yt_mode.findData(z.youtube_ws())))
+            self.yt_mode.blockSignals(False)
         self.ip_mode.set_value(z.ipset_mode())
         fk = z.fakes()
         for combo, key in ((self.fake_discord, "discord"), (self.fake_game, "game")):
@@ -181,7 +203,8 @@ class ServicePage(QWidget):
         if st.service_foreign_path:
             txt += "\nУстановлена из другой папки — нажмите «Установить», чтобы перенести."
         if st.running and st.source != "service":
-            txt += ("\n" if txt else "") + f"Сейчас работает winws.exe ({'сеанс' if st.source == 'app' else 'батник'})"
+            txt += ("\n" if txt else "") + (f"Сейчас работает {self.ctl.zap.winws.name} "
+                                            f"({'сеанс' if st.source == 'app' else 'батник'})")
         self.svc_strategy.setText(txt)
         self.svc_strategy.setVisible(bool(txt))
         self.wd_state.setText(f"Драйвер WinDivert: {st.windivert_state.lower() or 'не загружен'}")
@@ -213,6 +236,18 @@ class ServicePage(QWidget):
                 log.warn("Переустановите службу, чтобы она использовала новый Game Filter")
         except Exception as e:  # noqa: BLE001
             self.ctl.push_error(f"Game Filter: {e}")
+
+    def _set_youtube_ws(self):
+        mode = self.yt_mode.currentData()
+        try:
+            self.ctl.zap.set_youtube_ws(mode)
+            log.ok(f"YouTube WS: {self.yt_mode.currentText()}")
+            self.ctl.restart_if_running("YouTube WS")
+            if self.ctl.status.service_exists and not self.ctl.status.running:
+                log.warn("Переустановите службу, чтобы она использовала новый режим YouTube WS")
+        except Exception as e:  # noqa: BLE001
+            self.ctl.push_error(f"YouTube WS: {e}")
+            self.reload()
 
     def _set_ipset(self, mode):
         try:

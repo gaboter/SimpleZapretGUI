@@ -111,7 +111,7 @@ class LoadingButton(QPushButton):
             self.setIcon(ic)
 
     def _spin_color(self) -> str:
-        return "#06111D" if self.objectName() == "primary" else theme.ACCENT
+        return "#06111D" if self.objectName() in ("primary", "pillBtn") else theme.ACCENT
 
     def _tick(self):
         self._angle = (self._angle + 14) % 360
@@ -395,10 +395,13 @@ class StrategyCombo(QComboBox):
 
 # ================================================================ кнопка подключения
 class PowerButton(QAbstractButton):
-    """Большая круглая кнопка. Состояния: off | busy | on | error | external."""
+    """Большая круглая кнопка. Состояния: off | busy | on | error | external | download.
+
+    download — zapret не установлен: вместо символа питания стрелка загрузки, кольцо мягко
+    разгорается и гаснет, приглашая нажать."""
 
     COLORS = {"off": "#3A4859", "busy": theme.ACCENT, "on": theme.OK, "error": theme.ERR,
-              "external": theme.WARN}
+              "external": theme.WARN, "download": theme.ACCENT}
 
     def __init__(self, size: int = 176):
         super().__init__()
@@ -413,6 +416,13 @@ class PowerButton(QAbstractButton):
         self._anim = QPropertyAnimation(self, b"glow", self)
         self._anim.setDuration(420)
         self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._pulse = QPropertyAnimation(self, b"glow", self)
+        self._pulse.setDuration(2400)
+        self._pulse.setStartValue(0.15)
+        self._pulse.setKeyValueAt(0.5, 1.0)
+        self._pulse.setEndValue(0.15)
+        self._pulse.setEasingCurve(QEasingCurve.InOutSine)
+        self._pulse.setLoopCount(-1)
 
     def _tick(self):
         self._angle = (self._angle + 4.5) % 360
@@ -436,9 +446,13 @@ class PowerButton(QAbstractButton):
         else:
             self._spin.stop()
         self._anim.stop()
-        self._anim.setStartValue(self._glow)
-        self._anim.setEndValue(1.0 if s in ("on", "external", "error") else 0.0)
-        self._anim.start()
+        self._pulse.stop()
+        if s == "download":
+            self._pulse.start()
+        else:
+            self._anim.setStartValue(self._glow)
+            self._anim.setEndValue(1.0 if s in ("on", "external", "error") else 0.0)
+            self._anim.start()
         self.update()
 
     def state(self) -> str:
@@ -491,6 +505,13 @@ class PowerButton(QAbstractButton):
         p.setPen(QPen(sym, 5.5, Qt.SolidLine, Qt.RoundCap))
         p.setBrush(Qt.NoBrush)
         rad = ring.width() * 0.19
+        if self._state == "download":
+            cx, cy = ring.center().x(), ring.center().y()
+            p.drawLine(QPointF(cx, cy - rad * 1.15), QPointF(cx, cy + rad * 0.55))
+            p.drawLine(QPointF(cx - rad * 0.7, cy - rad * 0.15), QPointF(cx, cy + rad * 0.55))
+            p.drawLine(QPointF(cx + rad * 0.7, cy - rad * 0.15), QPointF(cx, cy + rad * 0.55))
+            p.drawLine(QPointF(cx - rad * 0.95, cy + rad * 1.2), QPointF(cx + rad * 0.95, cy + rad * 1.2))
+            return
         cx, cy = ring.center().x(), ring.center().y() + rad * 0.06
         p.drawArc(QRectF(cx - rad, cy - rad, rad * 2, rad * 2), 122 * 16, 296 * 16)
         p.drawLine(QPointF(cx, cy - rad * 1.22), QPointF(cx, cy - rad * 0.18))

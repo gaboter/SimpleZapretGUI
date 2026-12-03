@@ -458,7 +458,7 @@ class BuilderPage(QWidget):
             self.progress_text.setText(f"Подбор завершён за {spent // 60} мин {spent % 60} с.")
             return
         name = safe_filename(time.strftime("Подобранная %d.%m %H-%M"))
-        data = build_bat(b.strategy_template()).encode("utf-8")
+        data = build_bat(b.strategy_template(), self.ctl.zap.engine).encode("utf-8")
         USER_STRATEGIES_DIR.mkdir(parents=True, exist_ok=True)
         (USER_STRATEGIES_DIR / f"{name}.bat").write_bytes(data)
         (self.ctl.zap.root / f"{name}.bat").write_bytes(data)

@@ -42,7 +42,7 @@ def _driver_running() -> bool:
 
 def _someone_else_uses_driver(zap) -> bool:
     """Работает ли что-то, чему драйвер ещё нужен: winws, другие обходы, служба zapret."""
-    if winutil.process_running("winws.exe"):
+    if winutil.winws_running():
         return True
     if any(winutil.process_running(p) for p in OTHER_BYPASS_PROCESSES):
         return True
@@ -86,7 +86,7 @@ def session_end_cleanup(zap) -> str:
     if zap.own_process_alive():
         zap.stop_process(unload_driver=True)
         return "обход остановлен, драйвер WinDivert выгружен"
-    if winutil.process_running("winws.exe"):
+    if winutil.winws_running():
         return "обход запущен вне приложения — не трогаю"
     if leftover_driver_cleanup(zap):
         return "выгружен драйвер WinDivert, оставшийся без обхода"

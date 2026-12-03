@@ -23,6 +23,10 @@
 
 В конце из победителей собирается полная стратегия в формате zapret-discord-youtube и честно
 сравнивается с лучшей по автотесту стратегией на тех же целях.
+
+zapret 2.x (winws2.exe) понимает только Lua-приёмы (--lua-desync=...). Перебор по-прежнему ведётся
+в «кирпичиках» zapret 1.x, а перед запуском winws2 и при сборке итоговой стратегии каждая секция
+переводится в синтаксис zapret2 (см. engine2.py).
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import log, winutil
+from . import engine2, log, winutil
 from .lists import ListManager
 from .strategy import ResolveContext, resolve, split_sections, tokenize
 from .tester import check_https as _check_https_raw, resolve_all_ipv4
@@ -530,6 +534,10 @@ STD_GOOGLE = ('--dpi-desync=multisplit --dpi-desync-split-seqovl=681 --dpi-desyn
               f'--dpi-desync-split-seqovl-pattern={GOOGLE_TLS}')
 
 
+# параметры приёма в секции готовой стратегии: zapret 1.x (--dpi-desync...) и zapret2 (--payload/--lua-desync)
+DESYNC_PREFIXES = ("--dpi-desync", "--orig-", "--dup", "--payload", "--lua-desync", "--out-range")
+
+
 def section_args(template: str) -> dict[str, str]:
     """Приёмы обхода по секциям готовой стратегии: google, general, ipset (TCP), media (discord.media)."""
     out: dict[str, str] = {}
@@ -537,8 +545,7 @@ def section_args(template: str) -> dict[str, str]:
         text = " ".join(sec)
         if "--filter-udp" in text and "--filter-tcp" not in text:
             continue
-        args = " ".join(t for t in sec if t.startswith(("--dpi-desync", "--ip-id", "--orig-", "--dup"))
-                        and not t.startswith("--ip-id"))
+        args = " ".join(t for t in sec if t.startswith(DESYNC_PREFIXES))
         if not args:
             continue
         if "list-google.txt" in text:
@@ -559,7 +566,7 @@ def all_section_args(template: str) -> dict[str, list[str]]:
         text = " ".join(sec)
         if "--filter-udp" in text and "--filter-tcp" not in text:
             continue
-        args = " ".join(t for t in sec if t.startswith(("--dpi-desync", "--orig-", "--dup")))
+        args = " ".join(t for t in sec if t.startswith(DESYNC_PREFIXES))
         if not args:
             continue
         kind = ("google" if "list-google.txt" in text else "general" if "list-general.txt" in text else
@@ -601,7 +608,8 @@ def build_pool(key: str, named_templates: list[tuple[str, str]], ts_enabled: boo
         for kind in POOL_KINDS.get(key, ("general",)):
             for args_s in secs.get(kind, []):
                 args = tokenize(args_s)
-                desync = next((a.split("=", 1)[1] for a in args if a.startswith("--dpi-desync=")), "?")
+                desync = next((a.split("=", 1)[1] for a in args if a.startswith("--dpi-desync=")), "")
+                desync = desync or ",".join(dict.fromkeys(engine2.desync_funcs(args))) or "?"
                 hint.append(Candidate(args, f"из «{name}»: {_desync_label(desync)}", len(args), "подсказка"))
     if hint:
         stages.append(("готовые приёмы (подсказка)", uniq(hint)))
@@ -612,13 +620,16 @@ def build_pool(key: str, named_templates: list[tuple[str, str]], ts_enabled: boo
     return stages
 
 
-def compose(winners: dict[str, Optional[Candidate]], inherit: Optional[dict[str, str]] = None) -> str:
+def compose(winners: dict[str, Optional[Candidate]], inherit: Optional[dict[str, str]] = None,
+            engine: int = 1, blobs: Optional[dict[str, str]] = None) -> str:
     """Собрать полную стратегию. winners[key] = None — группа не подбиралась / не блокируется / не найдено.
 
     Всё, что не подбиралось, берётся из inherit — секций лучшей по автотесту стратегии пользователя
     (она уже доказала, что работает), а если её нет — из стандартных приёмов zapret-discord-youtube.
     """
     inherit = inherit or {}
+    if engine == 2:
+        return compose_v2(winners, inherit, blobs or {})
 
     def win(k: str) -> Optional[str]:
         c = winners.get(k)
@@ -656,6 +667,60 @@ def compose(winners: dict[str, Optional[Candidate]], inherit: Optional[dict[str,
     ]
     # --wf-* идут в одной секции с первым фильтром, как в стратегиях zapret-discord-youtube
     return " --new ".join([parts[0] + " " + parts[1]] + parts[2:])
+
+
+STD2_SITES = "--payload=tls_client_hello,http_req --lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda"
+STD2_GOOGLE = ("--payload=tls_client_hello "
+               "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero")
+
+
+def compose_v2(winners: dict[str, Optional[Candidate]], inherit: dict[str, str], blobs: dict[str, str]) -> str:
+    """То же, что compose, но в формате zapret-discord-youtube 2.x (winws2.exe, Lua-приёмы).
+
+    Каркас — как у general.bat 2.0.0: общий блок с --lua-init и шаблонами исключений (i — IP, h — домены),
+    YouTube WS, Discord голос, QUIC и Game Filter — штатные; подобранные приёмы ставятся в секции сайтов.
+    """
+    def win(k: str, *extra: str) -> Optional[str]:
+        c = winners.get(k)
+        return " ".join(engine2.translate_section(list(c.args) + list(extra), blobs)) if c else None
+
+    def v2(args: Optional[str]) -> Optional[str]:      # наследуемый приём — только если он уже zapret2
+        return args if args and "--lua-desync" in args else None
+
+    sites = win("sites") or v2(inherit.get("general")) or win("discord") or STD2_SITES
+    discord = win("discord") or sites
+    google = win("youtube", "--ip-id=zero") or v2(inherit.get("google")) or STD2_GOOGLE
+    ipset = win("cloudflare") or win("sites") or v2(inherit.get("ipset")) or sites
+    media = win("discord") or v2(inherit.get("media")) or discord
+    gen = f'--hostlist={LG}list-general.txt" --hostlist={LG}list-general-user.txt" --import=h'
+    parts = [
+        '--wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% '
+        '--wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% '
+        '--lua-init=@"%LUA%blobs.lua" --lua-init=@"%LUA%zapret-lib.lua" --lua-init=@"%LUA%zapret-antidpi.lua" '
+        f'--template=i --ipset-exclude={LG}ipset-exclude.txt" --ipset-exclude={LG}ipset-exclude-user.txt"',
+        f'--template=h --hostlist-exclude={LG}list-exclude.txt" --hostlist-exclude={LG}list-exclude-user.txt" '
+        '--import=i',
+        f'%YoutubeWSProfile% --name="Domain Quic" --filter-udp=443 {gen} --payload=quic_initial '
+        '--lua-desync=fake:blob=quic_google:repeats=6',
+        '--name="Discord Voice" --filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun '
+        '--payload=discord_ip_discovery,stun --lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6',
+        f'--name="Discord Media" --filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media {media}',
+        f'--name="Youtube" --filter-tcp=443 --hostlist={LG}list-google.txt" {google}',
+    ]
+    if discord != sites:
+        parts.append(f'--name="Discord TLS" --filter-tcp=80,443 --hostlist-domains={",".join(DISCORD_DOMAINS)} '
+                     f'--import=h {discord}')
+    parts += [
+        f'--name="Domain TLS" --filter-tcp=80,443 {gen} {sites}',
+        f'--name="IP Quic" --filter-udp=443 --ipset={LG}ipset-all.txt" --import=h --payload=quic_initial '
+        '--lua-desync=fake:blob=quic_google:repeats=6',
+        f'--name="IP TLS" --filter-tcp=80,443,8443 --ipset={LG}ipset-all.txt" --import=h {ipset}',
+        f'--name="GameFilter TCP" --filter-tcp=%GameFilterTCP% --ipset={LG}ipset-all.txt" --import=i '
+        '--out-range=-n3 --payload=all --lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda:payload=all',
+        f'--name="GameFilter UDP" --filter-udp=%GameFilterUDP% --ipset={LG}ipset-all.txt" --import=i '
+        '--out-range=-n2 --payload=all --lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all',
+    ]
+    return " --new ".join(parts)
 
 
 # ---------------------------------------------------------------- подбор
@@ -723,7 +788,12 @@ class Builder:
     def _start(self, sections: list[list[str]]) -> bool:
         """winws с несколькими секциями. False — winws не принял параметры."""
         ctx = self.zap.context()
-        args = ["--wf-tcp=80,443"]
+        if getattr(self.zap, "engine", 1) == 2:
+            blobs = engine2.blob_names(self.zap.lua_dir)
+            args = ["--wf-tcp-out=80,443"] + engine2.lua_init_args(self.zap.lua_dir)
+            sections = [engine2.translate_section(sec, blobs) for sec in sections]
+        else:
+            args = ["--wf-tcp=80,443"]
         for i, sec in enumerate(sections):
             if i:
                 args.append("--new")
@@ -868,6 +938,11 @@ class Builder:
         f = set()
         for t in c.args:
             name, _, val = t.partition("=")
+            if name == "--lua-desync":                 # zapret2: важна сама Lua-функция
+                f.add("mode:" + val.split(":", 1)[0])
+                continue
+            if name == "--payload":
+                continue
             f.add(name)
             if name == "--dpi-desync":
                 f |= {"mode:" + m for m in val.split(",")}
@@ -1336,7 +1411,9 @@ class Builder:
 
     def strategy_template(self) -> str:
         inherit = section_args(self.inherit_template) if self.inherit_template else {}
-        return compose({k: r.winner for k, r in self.results.items()}, inherit)
+        engine = getattr(self.zap, "engine", 1)
+        blobs = engine2.blob_names(self.zap.lua_dir) if engine == 2 else None
+        return compose({k: r.winner for k, r in self.results.items()}, inherit, engine, blobs)
 
 
 def resolve_ctx_template(template: str, ctx: ResolveContext) -> str:

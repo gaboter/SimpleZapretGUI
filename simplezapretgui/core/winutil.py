@@ -206,14 +206,15 @@ class ProcInfo:
     create_time: float
 
 
-def find_processes(image: str) -> list[ProcInfo]:
+def find_processes(image) -> list[ProcInfo]:
+    """Процессы с именем image (строка или набор имён, например WINWS_IMAGES)."""
     res: list[ProcInfo] = []
     if not psutil:
         return res
-    image = image.lower()
+    images = {image.lower()} if isinstance(image, str) else {i.lower() for i in image}
     for p in psutil.process_iter(["pid", "name", "exe", "create_time"]):
         try:
-            if (p.info["name"] or "").lower() != image:
+            if (p.info["name"] or "").lower() not in images:
                 continue
             try:
                 cmd = subprocess.list2cmdline(p.cmdline())
@@ -230,21 +231,40 @@ def find_processes(image: str) -> list[ProcInfo]:
     return res
 
 
-def process_running(image: str) -> bool:
+def process_running(image) -> bool:
     return bool(find_processes(image))
 
 
-def kill_image(image: str) -> None:
+def kill_image(image) -> None:
+    images = [image] if isinstance(image, str) else list(image)
     if psutil:
-        for pi in find_processes(image):
+        for pi in find_processes(images):
             try:
                 psutil.Process(pi.pid).kill()
             except Exception:
                 pass
-        if not find_processes(image):
+        if not find_processes(images):
             return
     if IS_WINDOWS:
-        run(["taskkill", "/IM", image, "/F"], timeout=10)
+        for im in images:
+            run(["taskkill", "/IM", im, "/F"], timeout=10)
+
+
+# Процесс обхода: winws.exe — zapret 1.x, winws2.exe — zapret 2.x (ядро zapret2).
+# Всё, что ищет, считает или завершает обход, работает с обоими именами.
+WINWS_IMAGES = ("winws.exe", "winws2.exe")
+
+
+def find_winws() -> list[ProcInfo]:
+    return find_processes(WINWS_IMAGES)
+
+
+def winws_running() -> bool:
+    return bool(find_winws())
+
+
+def kill_winws() -> None:
+    kill_image(WINWS_IMAGES)
 
 
 def open_path(path: str) -> None:

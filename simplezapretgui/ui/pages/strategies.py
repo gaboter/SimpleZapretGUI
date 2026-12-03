@@ -102,6 +102,78 @@ PARAMS = [
     ("--new", "Начать новую секцию"),
 ]
 
+# ---- zapret 2.x (winws2.exe, ядро zapret2): приёмы задаются Lua-функциями --lua-desync=функция:арг=знач
+GUIDE_2 = ("Параметры zapret2", "https://github.com/bol-van/zapret2",
+           "zapret2 от bol-van: --lua-desync, --payload, --template и др. (на нём работает zapret 2.x)")
+EXCL_2 = '--import=h'
+GEN_2 = f'--hostlist={L}list-general.txt" --hostlist={L}list-general-user.txt" {EXCL_2}'
+SITES_FAKE_2 = ('--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:'
+                'tcp_seq=-10000:tcp_ack=-66000:repeats=11 --lua-desync=multidisorder:pos=1,midsld')
+
+SNIPPETS_2 = [
+    ("Общий блок (Lua, исключения) — первым",
+     '--wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% '
+     '--wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% '
+     '--lua-init=@"%LUA%blobs.lua" --lua-init=@"%LUA%zapret-lib.lua" --lua-init=@"%LUA%zapret-antidpi.lua" '
+     f'--template=i --ipset-exclude={L}ipset-exclude.txt" --ipset-exclude={L}ipset-exclude-user.txt" --new '
+     f'--template=h --hostlist-exclude={L}list-exclude.txt" --hostlist-exclude={L}list-exclude-user.txt" '
+     '--import=i'),
+    ("YouTube QUIC (UDP 443) + YouTube WS",
+     f'%YoutubeWSProfile% --name="Domain Quic" --filter-udp=443 {GEN_2} --payload=quic_initial '
+     '--lua-desync=fake:blob=quic_google:repeats=6'),
+    ("Discord голос (UDP)",
+     '--name="Discord Voice" --filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun '
+     '--payload=discord_ip_discovery,stun --lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6'),
+    ("Discord media (TCP)",
+     '--name="Discord Media" --filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media '
+     '--payload=tls_client_hello --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google'),
+    ("Google/YouTube TLS (TCP 443)",
+     f'--name="Youtube" --filter-tcp=443 --hostlist={L}list-google.txt" --payload=tls_client_hello '
+     '--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero'),
+    ("Сайты: multisplit (TCP 80,443)",
+     f'--name="Domain TLS" --filter-tcp=80,443 {GEN_2} --payload=tls_client_hello,http_req '
+     '--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda'),
+    ("Сайты: fake + multidisorder",
+     f'--name="Domain TLS" --filter-tcp=80,443 {GEN_2} --payload=tls_client_hello '
+     + SITES_FAKE_2),
+    ("IPSet: TCP 80,443,8443",
+     f'--name="IP TLS" --filter-tcp=80,443,8443 --ipset={L}ipset-all.txt" {EXCL_2} '
+     '--payload=tls_client_hello,http_req --lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda'),
+    ("Game Filter (TCP)",
+     f'--name="GameFilter TCP" --filter-tcp=%GameFilterTCP% --ipset={L}ipset-all.txt" --import=i '
+     '--out-range=-n3 --payload=all --lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda:payload=all'),
+    ("Game Filter (UDP)",
+     f'--name="GameFilter UDP" --filter-udp=%GameFilterUDP% --ipset={L}ipset-all.txt" --import=i '
+     '--out-range=-n2 --payload=all --lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all'),
+]
+
+PARAMS_2 = [
+    ("--wf-tcp-out=", "Порты TCP, которые перехватывает WinDivert (общий параметр, в начале)"),
+    ("--wf-udp-out=", "Порты UDP, которые перехватывает WinDivert"),
+    ("--lua-init=@\"%LUA%zapret-antidpi.lua\"", "Подключить Lua-файл (blobs, zapret-lib, zapret-antidpi)"),
+    ("--blob=", "Свой фейк: имя:0xHEX или имя:@файл"),
+    ("--name=", "Название секции (для журнала)"),
+    ("--template=", "Секция-шаблон: её параметры подключаются через --import"),
+    ("--import=", "Взять параметры из шаблона (i — IP-исключения, h — ещё и исключения доменов)"),
+    ("--filter-tcp=", "Порты TCP, к которым относится секция"),
+    ("--filter-udp=", "Порты UDP, к которым относится секция"),
+    ("--filter-l7=", "Протоколы уровня приложения: discord, stun, quic, tls, http"),
+    ("--hostlist=", "Файл со списком доменов"),
+    ("--hostlist-exclude=", "Файл доменов-исключений"),
+    ("--hostlist-domains=", "Домены прямо в строке, через запятую"),
+    ("--ipset=", "Файл со списком IP/подсетей"),
+    ("--ipset-exclude=", "Файл IP-исключений"),
+    ("--payload=", "К какому содержимому применять приёмы: tls_client_hello, http_req, quic_initial, all"),
+    ("--lua-desync=fake:blob=tls_google:repeats=6", "Фейковый пакет (blob — имя из lua/blobs.lua)"),
+    ("--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda", "Нарезка с перекрытием"),
+    ("--lua-desync=multidisorder:pos=1,midsld", "Нарезка в обратном порядке"),
+    ("--lua-desync=fakedsplit:pos=1", "Нарезка с фейками"),
+    ("tcp_seq=-10000:tcp_ack=-66000", "Искажение фейка (добавить к fake): неверные номера пакетов"),
+    ("ip_id=zero", "Обнулять IP ID (добавить к приёму через двоеточие)"),
+    ("--out-range=-n3", "Обрабатывать только первые пакеты соединения"),
+    ("--new", "Начать новую секцию"),
+]
+
 
 class ArgsHighlighter(QSyntaxHighlighter):
     def __init__(self, doc):
@@ -158,7 +230,7 @@ class StrategiesPage(QWidget):
                              "У разных провайдеров работают разные стратегии. Встроенные обновляются вместе "
                              "с zapret, изменённая встроенная сохраняется как ваша копия.", "muted", wrap=True))
         links = []
-        for text, url, tip in GUIDES:
+        for text, url, tip in GUIDES + [GUIDE_2]:
             b = button(text, "link", icons.icon("external", theme.ACCENT, size=14), tip)
             b.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
             links.append(b)
@@ -222,7 +294,7 @@ class StrategiesPage(QWidget):
         ins_snip.clicked.connect(self._snippet_menu)
         ins_param = button("Параметр", icon=icons.icon("sliders"))
         ins_param.clicked.connect(self._param_menu)
-        preview = button("Команда", tip="Показать итоговую команду winws.exe")
+        preview = button("Команда", tip="Показать итоговую команду winws")
         preview.clicked.connect(self._preview)
 
         self.save_b = button("Сохранить", "primary", icons.icon("save", "#06111D"))
@@ -235,13 +307,13 @@ class StrategiesPage(QWidget):
         rl.addLayout(hbox(self.name_edit, self.kind, spacing=10))
         rl.addWidget(flow(ins_snip, ins_param, preview, spacing=6))
         rl.addWidget(label("Один параметр в строке. Строка «--new» начинает новую секцию. "
-                           "Переменные %BIN%, %LISTS%, %GameFilterTCP%, %GameFilterUDP% подставляются "
-                           "автоматически.", "faint", wrap=True))
+                           "Переменные %BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, "
+                           "%YoutubeWSOptions%, %YoutubeWSProfile% подставляются автоматически.", "faint", wrap=True))
         rl.addWidget(self.editor, 1)
         rl.addWidget(self.problems)
         rl.addWidget(flow(run_b, test_b, self.save_b, spacing=6, align_right=True))
         self.editor.setPlaceholderText("Пустая стратегия.\n\nДобавьте секции кнопкой «Секция-шаблон» или "
-                                       "впишите параметры winws.exe — по одному в строке.\n"
+                                       "впишите параметры winws — по одному в строке.\n"
                                        "Строка --new начинает новую секцию.")
 
         split.addWidget(left)
@@ -364,7 +436,7 @@ class StrategiesPage(QWidget):
             return ["стратегия пустая"]
         tpl = editor_to_template(self.editor.toPlainText())
         z = self.ctl.zap
-        probs = validate_template(tpl, z.bin_dir, z.lists_dir)
+        probs = validate_template(tpl, z.bin_dir, z.lists_dir, z.engine)
         if probs:
             self.problems.setStyleSheet(f"color:{theme.WARN}")
             self.problems.setText("• " + "\n• ".join(probs[:6]))
@@ -389,14 +461,14 @@ class StrategiesPage(QWidget):
 
     def _snippet_menu(self):
         m = QMenu(self)
-        for title, body in SNIPPETS:
+        for title, body in (SNIPPETS_2 if self.ctl.zap.engine == 2 else SNIPPETS):
             a = m.addAction(title)
             a.triggered.connect(lambda _=False, b=body: self._insert(b, True))
         m.exec(self.sender().mapToGlobal(self.sender().rect().bottomLeft()))
 
     def _param_menu(self):
         m = QMenu(self)
-        for p, desc in PARAMS:
+        for p, desc in (PARAMS_2 if self.ctl.zap.engine == 2 else PARAMS):
             a = m.addAction(f"{p}    —  {desc}")
             a.triggered.connect(lambda _=False, x=p: self._insert(x, False))
         m.exec(self.sender().mapToGlobal(self.sender().rect().bottomLeft()))
@@ -444,7 +516,7 @@ class StrategiesPage(QWidget):
                 QMessageBox.warning(self, "Стратегия", "Это имя занято встроенной стратегией.")
                 return False
         old = self.current if self.current_user else None
-        data = build_bat(tpl)
+        data = build_bat(tpl, self.ctl.zap.engine)
         USER_STRATEGIES_DIR.mkdir(parents=True, exist_ok=True)
         (USER_STRATEGIES_DIR / f"{name}.bat").write_bytes(data.encode("utf-8"))
         (self.ctl.zap.root / f"{name}.bat").write_bytes(data.encode("utf-8"))
@@ -502,7 +574,7 @@ class StrategiesPage(QWidget):
             self._create(name, editor_to_template(self.editor.toPlainText()) or s.template)
 
     def _create(self, name: str, tpl: str):
-        data = build_bat(tpl).encode("utf-8")
+        data = build_bat(tpl, self.ctl.zap.engine).encode("utf-8")
         USER_STRATEGIES_DIR.mkdir(parents=True, exist_ok=True)
         (USER_STRATEGIES_DIR / f"{name}.bat").write_bytes(data)
         (self.ctl.zap.root / f"{name}.bat").write_bytes(data)

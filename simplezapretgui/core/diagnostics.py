@@ -93,7 +93,7 @@ def run_diagnostics(zap: Zapret) -> list[Check]:
     res.append(Check("hosts без записей YouTube", "warn" if yt else "ok",
                      "В hosts есть записи youtube.com/youtu.be — они могут ломать YouTube" if yt else ""))
 
-    winws = winutil.process_running("winws.exe")
+    winws = winutil.winws_running()
     wd = winutil.service_query("WinDivert")
     if not winws and wd.exists and wd.state in ("RUNNING", "STOP_PENDING"):
         res.append(Check("Конфликт WinDivert", "warn",

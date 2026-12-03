@@ -80,6 +80,14 @@ QPushButton#link:hover {{ text-decoration: underline; }}
 QPushButton#seg {{ border-radius: 0; padding: 6px 12px; }}
 QPushButton#seg:checked {{ background: #22364C; border-color: {ACCENT}; color: {ACCENT}; }}
 QDialogButtonBox QPushButton {{ min-width: 80px; }}
+QPushButton#navItem {{ background: transparent; border: none; border-radius: 8px; padding: 9px 12px;
+    text-align: left; color: {MUTED}; font-size: 13px; }}
+QPushButton#navItem:hover {{ background: {SURFACE}; color: {TEXT}; }}
+QPushButton#navItem:checked {{ background: {SURFACE2}; color: {TEXT}; font-weight: 600; }}
+QFrame#pill {{ background: #13263A; border: 1px solid #1F4467; border-radius: 15px; }}
+QPushButton#pillBtn {{ background: {ACCENT}; color: #06111D; border: none; border-radius: 11px;
+    padding: 3px 10px; min-height: 16px; font-size: 12px; font-weight: 600; }}
+QPushButton#pillBtn:hover {{ background: #74BEFF; }}
 QToolButton#nav {{ background: transparent; border: none; border-radius: 9px; padding: 8px; }}
 QToolButton#nav:hover {{ background: {SURFACE}; }}
 QToolButton#nav:checked {{ background: {SURFACE2}; }}

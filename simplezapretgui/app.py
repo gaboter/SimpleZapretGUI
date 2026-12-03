@@ -149,7 +149,7 @@ def _main() -> int:
     from .ui import theme
     from .ui.behavior import AppBehavior
     from .ui.controller import Controller
-    from .ui.mainwindow import MainWindow
+    from .ui.compact import CompactWindow
 
     f = QFont("Segoe UI Variable Text")
     f.setPointSizeF(9.5)
@@ -158,7 +158,7 @@ def _main() -> int:
     app._szg_behavior = AppBehavior(app)   # плавный скролл, тёмные заголовки окон
 
     ctl = Controller()
-    win = MainWindow(ctl)
+    win = CompactWindow(ctl)
 
     # при выключении Windows отключаем обход и выгружаем драйвер, чтобы он не остался до следующего включения
     from .ui.session import SessionGuard

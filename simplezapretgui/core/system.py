@@ -42,13 +42,13 @@ def uninstall_cleanup(remove_hosts: bool = True) -> None:
         if ours:
             z.service_remove()
         else:
-            for p in winutil.find_processes("winws.exe"):
+            for p in winutil.find_winws():
                 if root in (p.exe or "").lower() and winutil.psutil:
                     try:
                         winutil.psutil.Process(p.pid).kill()
                     except Exception:
                         pass
-            if not winutil.process_running("winws.exe"):
+            if not winutil.winws_running():
                 for drv in ("WinDivert", "WinDivert14"):
                     winutil.service_stop(drv)
                     winutil.service_delete(drv)
