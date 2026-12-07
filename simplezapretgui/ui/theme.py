@@ -89,6 +89,14 @@ QPushButton#pillBtn {{ background: {ACCENT}; color: #06111D; border: none; borde
     padding: 3px 10px; min-height: 16px; font-size: 12px; font-weight: 600; }}
 QPushButton#pillBtn:hover {{ background: #74BEFF; }}
 QToolButton#nav {{ background: transparent; border: none; border-radius: 9px; padding: 8px; }}
+QToolButton#iconBtn {{ background: {SURFACE2}; border: 1px solid {LINE}; border-radius: 8px; padding: 0; }}
+QToolButton#iconBtn:hover {{ background: #233040; border-color: #33445A; }}
+QToolButton#iconBtn:disabled {{ background: transparent; }}
+QToolButton#iconBtn::menu-indicator {{ image: none; width: 0; }}
+QToolButton#linkBtn {{ background: transparent; border: none; color: {MUTED}; padding: 4px 8px; }}
+QToolButton#linkBtn:hover {{ color: {TEXT}; }}
+QToolButton#linkBtn::menu-indicator {{ image: none; width: 0; }}
+QWidget#searchline {{ background: transparent; }}
 QToolButton#nav:hover {{ background: {SURFACE}; }}
 QToolButton#nav:checked {{ background: {SURFACE2}; }}
 
@@ -104,6 +112,7 @@ QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center 
     border: none; background: transparent; }}
 QComboBox::down-arrow {{ image: url("{down}"); width: 12px; height: 12px; }}
 QComboBox::down-arrow:on {{ image: url("{up}"); }}
+QFrame#comboPopup {{ background: transparent; border: none; }}
 QComboBox QAbstractItemView {{
     background: {SURFACE}; border: 1px solid {LINE}; border-radius: 8px; outline: none; padding: 4px;
     selection-background-color: {SURFACE2};

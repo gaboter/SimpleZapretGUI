@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHeaderView, QLineEdi
 
 from ...core import log, winutil
 from .. import icons, theme
-from ..widgets import Segmented, button, card, flow, hbox, label, run_bg, setup_rows, vbox
+from ..widgets import Segmented, button, card, flow, hbox, label, search_field, setup_rows, vbox
 
 SOURCE_TEXT = {"builtin": "встроенный", "user": "пользовательский", "added": "пользовательский"}
 # какие внутренние категории входят в вкладку
@@ -178,20 +178,6 @@ class ListsPage(QWidget):
         self.tabs.changed.connect(self._show)
         self.desc = label("", "muted", wrap=True)
 
-        # проверка домена
-        self.check_box = card()
-        cl = vbox(margins=(12, 10, 12, 10), spacing=6)
-        self.check_box.setLayout(cl)
-        self.check_edit = QLineEdit()
-        self.check_edit.setPlaceholderText("Проверить сайт, например cdn.discordapp.com")
-        self.check_edit.returnPressed.connect(self._check)
-        self.check_btn = button("Проверить", icon=icons.icon("search"))
-        self.check_btn.clicked.connect(self._check)
-        self.check_res = label("", "muted", wrap=True)
-        self.check_res.hide()
-        cl.addLayout(hbox(self.check_edit, self.check_btn))
-        cl.addWidget(self.check_res)
-
         # IPSet — тоже про «что обходится», поэтому во вкладке «Обход»
         self.ipset_box = card()
         il = vbox(margins=(12, 10, 12, 10), spacing=6)
@@ -205,7 +191,7 @@ class ListsPage(QWidget):
                            "Все IP — для всех адресов (может ломать другие сайты).", "faint", wrap=True))
 
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Поиск по списку")
+        search_field(self.search)
         self.search.textChanged.connect(lambda t: self.proxy.setFilterFixedString(t.strip()))
 
         self.model = EntryModel()
@@ -236,7 +222,6 @@ class ListsPage(QWidget):
 
         root.addWidget(flow(self.tabs))
         root.addWidget(self.desc)
-        root.addWidget(self.check_box)
         root.addWidget(self.ipset_box)
         root.addWidget(self.search)
         root.addWidget(self.table, 1)
@@ -350,32 +335,6 @@ class ListsPage(QWidget):
                     lm.remove(c.key, hit)
         log.ok(f"Убрано записей: {len(picked)}")
         self._changed()
-
-    def _check(self):
-        d = self.check_edit.text().strip()
-        if not d:
-            return
-        self.check_btn.set_loading(True, "Проверка…")
-        self.check_res.hide()
-
-        def done(hits):
-            self.check_btn.set_loading(False)
-            self.check_res.show()
-            if not hits:
-                self.check_res.setText(f"«{d}» нет в списках. Обход может применяться к нему только через "
-                                       "IPSet (по IP-адресу).")
-                return
-            incl = sorted({v for _t, v, ex in hits if not ex})
-            excl = sorted({v for _t, v, ex in hits if ex})
-            parts = []
-            if incl:
-                parts.append("✓ Обход применяется (запись: " + ", ".join(incl) + ")")
-            if excl:
-                parts.append("✕ Но есть в исключениях — идёт напрямую (запись: " + ", ".join(excl) + ")")
-            self.check_res.setText("\n".join(parts))
-
-        run_bg(lambda: self.lm().lookup_ex(d), done,
-               lambda e: (self.check_btn.set_loading(False), self.ctl.push_error(e)))
 
     def _set_ipset(self, mode: str):
         try:

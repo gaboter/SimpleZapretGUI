@@ -6,12 +6,11 @@ import threading
 import traceback
 from typing import Callable, Optional
 
-from PySide6.QtCore import (Property, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, QRect,
-                            QRectF, QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel,
                                QLayout, QPushButton, QScrollArea, QSizePolicy, QStyledItemDelegate, QStyle,
-                               QStyleOptionViewItem, QVBoxLayout, QWidget)
+                               QStyleOptionViewItem, QTabWidget, QToolButton, QVBoxLayout, QWidget, QLineEdit)
 
 from . import theme
 
@@ -158,6 +157,19 @@ class LoadingButton(QPushButton):
         super().keyPressEvent(e)
 
 
+def set_enabled(w: QWidget, on: bool, reason: str = "") -> None:
+    """Включить/выключить элемент. У выключенного в подсказке — почему он недоступен (подсказки Qt показывает
+    и у выключенных элементов); у включённого возвращается его обычная подсказка."""
+    if w.property("_tip0") is None:
+        w.setProperty("_tip0", w.toolTip())
+    base = w.property("_tip0") or ""
+    w.setEnabled(on)
+    if on or not reason:
+        w.setToolTip(base)
+    else:
+        w.setToolTip(f"Недоступно: {reason}" + (f"\n\n{base}" if base else ""))
+
+
 def button(text: str, obj: str = "", icon=None, tip: str = "") -> LoadingButton:
     b = LoadingButton(text)
     if obj:
@@ -169,6 +181,49 @@ def button(text: str, obj: str = "", icon=None, tip: str = "") -> LoadingButton:
         b.setToolTip(tip)
     b.setCursor(Qt.PointingHandCursor)
     return b
+
+
+def search_field(edit: Optional[QLineEdit] = None) -> QLineEdit:
+    """Единый вид поиска: лупа слева, подсказка «Поиск…», крестик очистки."""
+    from . import icons
+    edit = edit or QLineEdit()
+    edit.setPlaceholderText("Поиск…")
+    edit.addAction(icons.icon("search", theme.MUTED, size=16), QLineEdit.LeadingPosition)
+    edit.setClearButtonEnabled(True)
+    return edit
+
+
+def icon_button(name: str, tip: str, menu=None) -> QToolButton:
+    """Квадратная кнопка-значок 32×32; с menu — открывает его по нажатию."""
+    from . import icons
+    b = QToolButton()
+    b.setObjectName("iconBtn")
+    b.setIcon(icons.icon(name, theme.MUTED, theme.TEXT, 16))
+    b.setIconSize(QSize(16, 16))
+    b.setFixedSize(32, 32)
+    b.setToolTip(tip)
+    b.setCursor(Qt.PointingHandCursor)
+    if menu is not None:
+        b.setMenu(menu)
+        b.setPopupMode(QToolButton.InstantPopup)
+    return b
+
+
+class FullTabs(QTabWidget):
+    """Вкладки, ярлыки которых делят всю ширину поровну."""
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def tabInserted(self, i):
+        super().tabInserted(i)
+        self._fit()
+
+    def _fit(self):
+        n = max(1, self.count())
+        w = max(60, self.width() // n - 28)            # 28 — отступы ярлыка из темы (14 + 14)
+        self.tabBar().setStyleSheet(f"QTabBar::tab {{ width: {w}px; }}")
 
 
 def hbox(*items, spacing: int = 8, margins=(0, 0, 0, 0)) -> QHBoxLayout:
@@ -275,10 +330,11 @@ def paint_battery(p: QPainter, rect: QRectF, score: Optional[float], stale: bool
         p.setBrush(c)
         p.drawRoundedRect(r, 1, 1)
     if with_text:
-        p.setPen(QColor(theme.MUTED if score is None else col))
-        f = QFont(p.font())
+        # цвет несёт сама батарейка; число рядом — спокойное, моноширинное, чтобы проценты стояли в столбик
+        p.setPen(QColor(theme.FAINT if score is None else theme.MUTED))
+        f = QFont("Cascadia Mono")
+        f.setStyleHint(QFont.Monospace)
         f.setPointSizeF(8.5)
-        f.setBold(score is not None)
         p.setFont(f)
         txt = "—" if score is None else f"{round(score * 100)}%"
         p.drawText(QRectF(x + w + 6, rect.top(), 40, rect.height()), Qt.AlignVCenter | Qt.AlignLeft, txt)
@@ -324,7 +380,7 @@ class StrategyDelegate(QStyledItemDelegate):
         score = index.data(ROLE_SCORE)
         paint_battery(p, QRectF(r.left() + 10, r.top(), 70, r.height()), score, bool(index.data(ROLE_STALE)))
         p.setPen(QColor(theme.TEXT))
-        tr = QRectF(r.left() + 84, r.top(), r.width() - 150, r.height())
+        tr = QRectF(r.left() + 84, r.top(), r.width() - 84 - (70 if index.data(ROLE_USER) else 12), r.height())
         p.drawText(tr, Qt.AlignVCenter | Qt.AlignLeft,
                    p.fontMetrics().elidedText(name, Qt.ElideRight, int(tr.width())))
         if index.data(ROLE_USER):
@@ -345,7 +401,6 @@ class StrategyCombo(QComboBox):
         self.setMinimumHeight(40)
         self.setMaxVisibleItems(9)
         self.setCursor(Qt.PointingHandCursor)
-        self.setProperty("popupExtra", 84 + 70)     # батарейка слева и пометка «своя» справа
 
     def fill(self, items: list[dict], current: str = ""):
         """items: [{name, score, user, stale}] — уже отсортированы."""
@@ -391,138 +446,6 @@ class StrategyCombo(QComboBox):
         path.lineTo(cx, cy + 2)
         path.lineTo(cx + 4, cy - 2)
         p.drawPath(path)
-
-
-# ================================================================ кнопка подключения
-class PowerButton(QAbstractButton):
-    """Большая круглая кнопка. Состояния: off | busy | on | error | external | download.
-
-    download — zapret не установлен: вместо символа питания стрелка загрузки, кольцо мягко
-    разгорается и гаснет, приглашая нажать."""
-
-    COLORS = {"off": "#3A4859", "busy": theme.ACCENT, "on": theme.OK, "error": theme.ERR,
-              "external": theme.WARN, "download": theme.ACCENT}
-
-    def __init__(self, size: int = 176):
-        super().__init__()
-        self.setFixedSize(size, size)
-        self.setCursor(Qt.PointingHandCursor)
-        self._state = "off"
-        self._angle = 0.0
-        self._glow = 0.0
-        self._spin = QTimer(self)
-        self._spin.setInterval(16)
-        self._spin.timeout.connect(self._tick)
-        self._anim = QPropertyAnimation(self, b"glow", self)
-        self._anim.setDuration(420)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._pulse = QPropertyAnimation(self, b"glow", self)
-        self._pulse.setDuration(2400)
-        self._pulse.setStartValue(0.15)
-        self._pulse.setKeyValueAt(0.5, 1.0)
-        self._pulse.setEndValue(0.15)
-        self._pulse.setEasingCurve(QEasingCurve.InOutSine)
-        self._pulse.setLoopCount(-1)
-
-    def _tick(self):
-        self._angle = (self._angle + 4.5) % 360
-        self.update()
-
-    def get_glow(self):
-        return self._glow
-
-    def set_glow(self, v):
-        self._glow = v
-        self.update()
-
-    glow = Property(float, get_glow, set_glow)
-
-    def set_state(self, s: str):
-        if s == self._state:
-            return
-        self._state = s
-        if s == "busy":
-            self._spin.start()
-        else:
-            self._spin.stop()
-        self._anim.stop()
-        self._pulse.stop()
-        if s == "download":
-            self._pulse.start()
-        else:
-            self._anim.setStartValue(self._glow)
-            self._anim.setEndValue(1.0 if s in ("on", "external", "error") else 0.0)
-            self._anim.start()
-        self.update()
-
-    def state(self) -> str:
-        return self._state
-
-    def paintEvent(self, _):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        W = self.width()
-        c = self.rect().center()
-        col = QColor(self.COLORS.get(self._state, "#3A4859"))
-        # мягкое свечение
-        if self._glow > 0.01:
-            g = QRadialGradient(c, W / 2)
-            gc = QColor(col)
-            gc.setAlpha(int(70 * self._glow))
-            g.setColorAt(0.55, gc)
-            g.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.setPen(Qt.NoPen)
-            p.setBrush(g)
-            p.drawEllipse(self.rect())
-        m = W * 0.13
-        ring = QRectF(self.rect()).adjusted(m, m, -m, -m)
-        # основа
-        base = QRadialGradient(ring.center(), ring.width() / 2)
-        base.setColorAt(0, QColor("#1D2835"))
-        base.setColorAt(1, QColor("#141C26"))
-        p.setBrush(base)
-        hover = self.underMouse()
-        p.setPen(QPen(QColor("#2A3748" if not hover else "#34465B"), 1.5))
-        p.drawEllipse(ring)
-        # кольцо состояния
-        pen = QPen(col, 4, Qt.SolidLine, Qt.RoundCap)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        rr = ring.adjusted(6, 6, -6, -6)
-        if self._state == "busy":
-            p.drawArc(rr, int(-self._angle * 16), 100 * 16)
-            faint = QColor(col)
-            faint.setAlpha(50)
-            p.setPen(QPen(faint, 4))
-            p.drawArc(rr, int((-self._angle + 110) * 16), 250 * 16)
-        else:
-            if self._state == "off":
-                c2 = QColor(col)
-                p.setPen(QPen(c2, 3))
-            p.drawEllipse(rr)
-        # символ питания, геометрически по центру кольца
-        sym = QColor(col if self._state != "off" else ("#8A9AAD" if hover else "#6B7B8E"))
-        p.setPen(QPen(sym, 5.5, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        rad = ring.width() * 0.19
-        if self._state == "download":
-            cx, cy = ring.center().x(), ring.center().y()
-            p.drawLine(QPointF(cx, cy - rad * 1.15), QPointF(cx, cy + rad * 0.55))
-            p.drawLine(QPointF(cx - rad * 0.7, cy - rad * 0.15), QPointF(cx, cy + rad * 0.55))
-            p.drawLine(QPointF(cx + rad * 0.7, cy - rad * 0.15), QPointF(cx, cy + rad * 0.55))
-            p.drawLine(QPointF(cx - rad * 0.95, cy + rad * 1.2), QPointF(cx + rad * 0.95, cy + rad * 1.2))
-            return
-        cx, cy = ring.center().x(), ring.center().y() + rad * 0.06
-        p.drawArc(QRectF(cx - rad, cy - rad, rad * 2, rad * 2), 122 * 16, 296 * 16)
-        p.drawLine(QPointF(cx, cy - rad * 1.22), QPointF(cx, cy - rad * 0.18))
-
-    def enterEvent(self, e):
-        self.update()
-        super().enterEvent(e)
-
-    def leaveEvent(self, e):
-        self.update()
-        super().leaveEvent(e)
 
 
 # ================================================================ переключатель

@@ -1,14 +1,18 @@
-"""Подбор стратегии — автоматический поиск работающих приёмов обхода по методике blockcheck."""
+"""Подбор стратегии.
+
+Если автотест уже запускался — подбор опирается на его результаты: основой берётся стратегия, открывшая
+больше всего адресов, недостающее переносится из стратегий, где оно у пользователя открылось, а с нуля
+подбирается только то, что не открыла ни одна. Без автотеста — классический перебор по группам."""
 from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QLineEdit, QListWidget, QListWidgetItem,
                                QPlainTextEdit, QProgressBar, QVBoxLayout, QWidget)
 
-from ...core import log
+from ...core import knowledge, log
 from ...core.builder import SITE_STATUS, Builder, GroupResult, check_site, site_pool
 from ...core.lists import normalize, validate
 from ...core.paths import USER_STRATEGIES_DIR
@@ -43,8 +47,11 @@ class GroupCard(QFrame):
         self.setLayout(lay)
         self.dot = Dot()
         self.state = label("ожидание", "muted")
-        lay.addLayout(hbox(label(title, "h2"), None, self.dot, self.state, spacing=8))
-        lay.addWidget(label(GROUP_HINT.get(key, ""), "faint", wrap=True))
+        t = label(title, "h2")
+        t.setWordWrap(True)
+        lay.addLayout(hbox(t, None, self.dot, self.state, spacing=8))
+        if GROUP_HINT.get(key):
+            lay.addWidget(label(GROUP_HINT[key], "faint", wrap=True))
         self.detail = label("", "muted", wrap=True)
         self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.detail)
@@ -59,12 +66,17 @@ class GroupCard(QFrame):
             self.state.setStyleSheet(f"color:{STATE_COLOR.get(r.state, theme.MUTED)};")
         lines = []
         if r.targets:
-            lines.append("Проверяю: " + ", ".join(r.targets))
+            lines.append(("Адреса: " if r.key == "base" or r.key.startswith("b") else "Проверяю: ")
+                         + ", ".join(r.targets))
         if r.baseline:
             lines.append(r.baseline)
         if r.tried:
             lines.append(f"Испробовано вариантов: {r.tried}, рабочих: {len(r.working)}")
-        if r.winner:
+        if r.winner and r.key == "base":
+            pass
+        elif r.winner and r.key.startswith("b"):
+            lines.append(f"Приём: {r.winner.label}")
+        elif r.winner:
             lines.append(f"Лучший: {r.winner.label}")
             lines.append(f"Стабильность: {round(r.stability * 100)}%")
         if r.note:
@@ -202,16 +214,10 @@ class BuilderPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 14)
         root.setSpacing(10)
-        root.addWidget(label("Подбор стратегии", "h1"))
-        root.addWidget(label(
-            "Программа сама переберёт приёмы обхода — нарезку пакетов, фейки, перекрытие sequence, TTL — и "
-            "соберёт стратегию, которая работает именно у вашего провайдера. Десятки вариантов проверяются "
-            "одновременно на разных заблокированных адресах, поэтому подбор занимает минуты, а не часы. "
-            "Пока он идёт, обход временно выключен.", "muted", wrap=True))
-        how = button("Как устроены приёмы обхода (документация zapret)", "link",
-                     icons.icon("external", theme.ACCENT, size=14))
-        how.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://github.com/bol-van/zapret#nfqws")))
-        root.addWidget(flow(how))
+        root.addWidget(label("Подбор стратегии", "h2"))
+        root.addWidget(label("Собирает стратегию под вашего провайдера: берёт лучшую по автотесту, добавляет "
+                             "приёмы из других стратегий и подбирает то, что не открыла ни одна. На время "
+                             "подбора обход выключается", "muted", wrap=True))
 
         # --- «у вас уже есть хорошая стратегия» / «сначала автотест»
         self.gate = card("invite")
@@ -232,6 +238,9 @@ class BuilderPage(QWidget):
         ol = vbox(margins=(14, 12, 14, 12), spacing=10)
         opt.setLayout(ol)
         ol.addWidget(label("Что подбирать", "h2"))
+        self.plan_info = label("", wrap=True)
+        self.plan_info.hide()
+        ol.addWidget(self.plan_info)
         self.cb = {}
         boxes = []
         for key, title in GROUPS:
@@ -240,6 +249,7 @@ class BuilderPage(QWidget):
             c.setToolTip(GROUP_HINT[key])
             self.cb[key] = c
             boxes.append(c)
+        self.cb["sites"].toggled.connect(self._sites_toggled)
         self.sites_b = button("Какие сайты?", "link", icons.icon("list", theme.ACCENT, size=14),
                               "Показать, какие сайты проверяются в группе «Другие сайты», и выбрать свои")
         self.sites_b.clicked.connect(self._choose_sites)
@@ -280,7 +290,7 @@ class BuilderPage(QWidget):
         self.done_card.hide()
         root.addWidget(self.done_card)
 
-        # --- группы
+        # --- группы (обычный подбор) и части сборки (подбор по автотесту)
         self.grid = CardGrid(min_card_width=260)
         self.cards = {}
         for key, title in GROUPS:
@@ -288,6 +298,14 @@ class BuilderPage(QWidget):
             self.cards[key] = gc
             self.grid.add(gc)
         root.addWidget(self.grid)
+        self.dyn_holder = vbox(spacing=0)
+        root.addLayout(self.dyn_holder)
+        self.dyn_grid = None
+        self.dyn_cards: dict[str, GroupCard] = {}
+        self._plan_mode = False
+        self._plan_mode_seen = False
+        self._classic_sites = True
+        self._last_plan = None
 
         root.addWidget(label("Ход подбора", "h2"))
         self.log_view = QPlainTextEdit()
@@ -319,7 +337,95 @@ class BuilderPage(QWidget):
             break
         return None, None
 
+    def _autotest_plan_possible(self) -> bool:
+        ver = self.ctl.zap.version()
+        names = {s.name for s in self.ctl.zap.strategies() if not s.error}
+        return any(n in names and r.get("zapret_version") == ver and r.get("details")
+                   for n, r in self.ctl.results.data.items())
+
+    def _plan_preview(self):
+        """План по автотесту — без сети (адреса для IPSet не известны, поэтому это прикидка)."""
+        if not self.ctl.zap.installed() or not self._autotest_plan_possible():
+            self._plan_mode = False
+            self._apply_mode()
+            return
+        zap = self.ctl.zap
+        data = dict(self.ctl.results.data)
+
+        def work():
+            return knowledge.build_plan([s for s in zap.strategies() if not s.error], data, zap.version(),
+                                        zap.context(), {}, context=knowledge.context_fingerprint(zap))
+
+        def done(plan):
+            self._plan_mode = plan.usable
+            self._last_plan = plan
+            if plan.usable:
+                self.plan_info.setText(self._plan_text(plan))
+            elif plan.stale:
+                # результаты есть, но автотест шёл при других настройках — честно говорим, почему подбор обычный
+                self.inherit_info.setText("Автотест запускался при других настройках IPSet или YouTube WS, поэтому "
+                                          "подбор не может опереться на его результаты. Запустите автотест заново.")
+            self._apply_mode()
+
+        run_bg(work, done, lambda _e: None)
+
+    def _plan_text(self, plan) -> str:
+        gaps = plan.gap_hosts()
+        borrowed = sum(len(e.hosts) for e in plan.borrowed)
+        txt = (f"Подбор опирается на автотест ({len(plan.tested)} стратегий). Основа — «{plan.base}»: "
+               f"открывает {len(plan.base_ok)} из {len(plan.hosts)} адресов.")
+        if borrowed:
+            txt += (f" Ещё {borrowed} адр. возьмёт из " + ", ".join(f"«{n}»" for n in
+                    dict.fromkeys(e.strategy for e in plan.borrowed)) + ".")
+        if gaps:
+            txt += f" Подберёт заново: {', '.join(gaps[:6])}" + (" и др." if len(gaps) > 6 else "") + "."
+        if plan.ws_hosts:
+            txt += (" Видеопоток YouTube (" + ", ".join(plan.ws_hosts) + ") ведёт режим YouTube WS — его подбор не "
+                    "трогает, проверяйте видео по факту.")
+        if plan.skipped:
+            txt += f" Не учтены: {', '.join(list(plan.skipped)[:4])}" + (" и др." if len(plan.skipped) > 4 else "") \
+                   + " (их нельзя проверить)."
+        if not borrowed and not gaps:
+            if len(plan.base_ok) == len(plan.hosts):
+                txt += " Она открывает всё — дособирать нечего, можно просто включить её."
+            else:
+                txt += " Улучшить её за счёт других стратегий нечем."
+        if self.cb["sites"].isChecked():
+            txt += " Отмечено «Ещё и свои сайты» — подбор дополнительно проверит сайты из вашего списка обхода."
+        return txt
+
+    def _apply_mode(self):
+        """По автотесту группы не выбираются — участвуют все адреса автотеста (плюс «Другие сайты»)."""
+        plan = self._plan_mode
+        self.plan_info.setVisible(plan)
+        for k, c in self.cb.items():
+            if k != "sites":
+                c.setVisible(not plan)
+        self.cb["sites"].setText("Ещё и свои сайты" if plan else "Другие сайты")
+        self.cb["sites"].setToolTip("Дополнительно проверить сайты из списка обхода (автотест их не проверял)"
+                                    if plan else GROUP_HINT["sites"])
+        if plan and not self._plan_mode_seen:
+            # по автотесту свои сайты — по желанию: без них подбор быстрее; выбор для обычного подбора помним
+            self._plan_mode_seen = True
+            self._classic_sites = self.cb["sites"].isChecked()
+            self.cb["sites"].setChecked(bool(self._custom_sites()))
+        elif not plan and self._plan_mode_seen:
+            self._plan_mode_seen = False
+            self.cb["sites"].setChecked(self._classic_sites)
+        self.inherit_info.setVisible(not plan)
+        if not self.builder:
+            self.grid.setVisible(not plan)          # по автотесту карточки — части сборки, они появятся при запуске
+        self.sites_info.setVisible(not plan or self.cb["sites"].isChecked())
+
+    def _sites_toggled(self, on: bool):
+        if not hasattr(self, "sites_info"):
+            return
+        self.sites_info.setVisible(on or not self._plan_mode)
+        if self._plan_mode and self._last_plan is not None and self._last_plan.usable:
+            self.plan_info.setText(self._plan_text(self._last_plan))
+
     def _inherit_summary(self):
+        self._plan_preview()
         best, score = self._best_existing()
         tested = any(i["score"] is not None for i in self.ctl.sorted_strategies())
         # подсказка над подбором: подбор нужен, когда хороших стратегий нет
@@ -381,8 +487,9 @@ class BuilderPage(QWidget):
         if self.ctl.busy:
             log.warn(f"Подождите: {self.ctl.busy}")
             return
-        keys = [k for k, c in self.cb.items() if c.isChecked()]
-        if not keys:
+        plan_mode = self._plan_mode            # из предварительного разбора: автотест пригоден для опоры
+        keys = [k for k, c in self.cb.items() if c.isChecked() and (not plan_mode or k == "sites")]
+        if not keys and not plan_mode:
             self._on_log("Отметьте хотя бы одну группу.")
             return
         custom = self._custom_sites()
@@ -399,9 +506,12 @@ class BuilderPage(QWidget):
                                timeout=float(self.ctl.settings.get("test_timeout") or 5),
                                proven_templates=proven, custom_sites=custom, best_existing=best,
                                inherit_template=good_tpl,
+                               autotest=dict(self.ctl.results.data), version=self.ctl.zap.version(),
                                on_progress=lambda s, i, n: self.bridge.progress.emit(s, i, n),
                                on_group=lambda r: self.bridge.group.emit(r),
                                on_log=lambda s: self.bridge.log.emit(s))
+        self._reset_dyn()
+        self.grid.setVisible(not plan_mode)
         for k, gc in self.cards.items():
             gc.setVisible(k in keys)
             gc.show_result(GroupResult(k, k, state="ожидание"))
@@ -416,7 +526,8 @@ class BuilderPage(QWidget):
         self.progress.show()
         self._started = time.time()
         self.clock.start()
-        self._on_log("Начинаю подбор. Обход на время подбора выключен.")
+        self._on_log("Начинаю подбор" + (" по результатам автотеста" if plan_mode else "")
+                     + ". Обход на время подбора выключен.")
         run_bg(self.builder.run, self._finished, self._failed)
 
     def stop(self):
@@ -446,6 +557,45 @@ class BuilderPage(QWidget):
         self._reset()
         found = {k: r for k, r in results.items() if r.winner}
         spent = int(time.time() - self._started)
+        if b.plan is not None and (b.cancelled or b.cancel.is_set()):
+            # остановленный подбор не сохраняем: собранное не проверено целиком
+            self.done_text.setText("Подбор остановлен — новая стратегия не сохранена, ведь её не успели проверить "
+                                   "целиком. Запустите подбор ещё раз, когда будет время.")
+            self.done_card.show()
+            for w in (self.on_b, self.test_b, self.edit_b):
+                w.hide()
+            self.progress_text.setText(f"Подбор остановлен через {spent // 60} мин {spent % 60} с.")
+            return
+        if b.plan is not None and (b.nothing_to_do or not (b.overrides or b.gap_overrides)):
+            base = b.plan.base
+            skipped = {**b.plan.skipped, **b.skipped_hosts}
+            if b.nothing_to_do:
+                text = (f"Стратегия «{base}» уже открывает всё, что удалось проверить, — новая стратегия не нужна. "
+                        "Включите её.")
+            elif b.no_gain and b.compare:
+                n_ok, n_tot = b.compare["new"]
+                _bn, o_ok, o_tot = b.compare["best"]
+                text = (f"Найденные приёмы в составе стратегии не дали выигрыша: с ними {n_ok} из {n_tot} проверок, у "
+                        f"«{base}» — {o_ok} из {o_tot}. Новую стратегию не сохраняю: «{base}» остаётся лучшей.")
+            elif b.no_gain or not b.unsolved:
+                text = (f"Найденные приёмы в составе стратегии не дали выигрыша над «{base}» — новую стратегию не "
+                        "сохраняю: основа остаётся лучшей.")
+            else:
+                text = (f"Улучшить «{base}» не удалось: не открылись " + ", ".join(dict.fromkeys(b.unsolved))
+                        + ". Других рабочих приёмов для них не нашлось — основа остаётся лучшим вариантом.")
+            if b.plan.ws_hosts:
+                text += ("\n\nВидеопоток YouTube (" + ", ".join(b.plan.ws_hosts) + ") ведёт режим YouTube WS — "
+                         "проверьте видео по факту или смените режим в «Сервисе».")
+            if skipped:
+                text += "\n\nНе проверялись: " + "; ".join(f"{h} — {why}" for h, why in list(skipped.items())[:5])
+            self.done_text.setText(text)
+            self.saved_name = base
+            self.done_card.show()
+            self.on_b.show()
+            self.test_b.show()
+            self.edit_b.hide()
+            self.progress_text.setText(f"Подбор завершён за {spent // 60} мин {spent % 60} с.")
+            return
         if not found:
             unblocked = all(r.state == "не блокируется" for r in results.values())
             self.done_text.setText(
@@ -464,7 +614,15 @@ class BuilderPage(QWidget):
         (self.ctl.zap.root / f"{name}.bat").write_bytes(data)
         self.saved_name = name
         self.ctl.strategies_changed.emit()
-        parts = [f"{r.title}: {r.winner.label}" for r in found.values()]
+        parts = [f"{r.title}: {r.winner.label}" for r in found.values() if r.key != "base"]
+        if b.plan is not None:
+            parts.insert(0, f"Основа — «{b.plan.base}».")
+            if b.unsolved:
+                parts.append("Не удалось открыть: " + ", ".join(dict.fromkeys(b.unsolved))
+                             + " — там остаются приёмы основы.")
+            skipped = {**b.plan.skipped, **b.skipped_hosts}
+            if skipped:
+                parts.append("Не проверялись: " + "; ".join(f"{h} — {why}" for h, why in list(skipped.items())[:5]))
         verdict = ""
         cmp = b.compare
         if "new" in cmp:
@@ -508,8 +666,20 @@ class BuilderPage(QWidget):
             self.progress_text.setText(text)
             self.ctl.test_progress.emit(min(i, n), n, text)
 
+    def _reset_dyn(self):
+        if self.dyn_grid is not None:
+            self.dyn_holder.removeWidget(self.dyn_grid)
+            self.dyn_grid.deleteLater()
+        self.dyn_grid = CardGrid(min_card_width=260)
+        self.dyn_holder.addWidget(self.dyn_grid)
+        self.dyn_cards = {}
+
     def _on_group(self, r: GroupResult):
-        gc = self.cards.get(r.key)
+        gc = self.cards.get(r.key) if r.key in dict(GROUPS) else self.dyn_cards.get(r.key)
+        if gc is None and r.key not in dict(GROUPS):
+            gc = GroupCard(r.key, r.title)
+            self.dyn_cards[r.key] = gc
+            self.dyn_grid.add(gc)
         if gc:
             gc.show_result(r)
 

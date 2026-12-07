@@ -28,6 +28,7 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -94,7 +95,10 @@ class Detection:
     sys_ip: str = ""                # адрес от системного DNS
     doh_ip: str = ""                # адрес через DoH
     listed: str = ""                # "" | include (уже в списке обхода) | exclude (в исключениях)
+    hits: list = field(default_factory=list)    # [(категория, запись, это_исключение)] из списков
     extra: list = field(default_factory=list)   # заметки для подсказки в таблице
+    verify: str = ""                # проверка с обходом: "" | busy | ok | fail | skip
+    verify_note: str = ""
 
     @property
     def can_add(self) -> bool:
@@ -404,6 +408,57 @@ def detect_many(queries: list[str], timeout: float = 5.0, workers: int = 6,
             if on_result:
                 on_result(d)
     return [results[q] for q in uniq]
+
+
+def verify_bypass(zap, strategy: str, hosts: list[str], user_list: Path, timeout: float = 5.0,
+                  cancel: Optional[threading.Event] = None) -> dict[str, tuple[bool, object]]:
+    """Открываются ли сайты с обходом: запускает стратегию и проверяет hosts (HTTP, TLS 1.2, TLS 1.3).
+
+    Стратегии применяются только к сайтам из списков, поэтому домены, которых там нет, на время проверки
+    дописываются в пользовательский список (user_list) и сразу после неё убираются — ещё до того, как
+    вернётся прежний обход. Прежнее состояние (служба / сеанс / выключено) восстанавливает TestRunner.
+    Итог: {домен: (открывается, {проверка: код} или текст ошибки)}."""
+    from .tester import TestRunner, resource_targets
+    targets = resource_targets(hosts)
+    original = user_list.read_bytes() if user_list.exists() else None
+    restored = threading.Event()
+
+    def restore(_r=None):
+        if restored.is_set():
+            return
+        restored.set()
+        if original is None:
+            user_list.unlink(missing_ok=True)
+        else:
+            user_list.write_bytes(original)
+
+    have = set()
+    if original is not None:
+        have = {x.strip().lower() for x in original.decode("utf-8", "ignore").splitlines()}
+    add = [t.name for t in targets if t.name not in have]
+    runner = TestRunner(zap, [strategy], timeout=timeout, parallel=8, targets=targets, on_result=restore)
+    if cancel is not None:
+        runner.cancel = cancel
+    try:
+        if add:
+            text = (original or b"").decode("utf-8", "ignore")
+            if text and not text.endswith("\n"):
+                text += "\n"
+            user_list.parent.mkdir(parents=True, exist_ok=True)
+            user_list.write_bytes((text + "\n".join(add) + "\n").encode("utf-8"))
+        results = runner.run()
+    finally:
+        restore()
+    out: dict[str, tuple[bool, object]] = {}
+    r = results[0] if results else None
+    if r is None:
+        return out
+    if r.error:
+        return {t.name: (False, f"стратегия не запустилась: {r.error}") for t in targets}
+    for d in r.details:
+        tests = d.get("tests", {})
+        out[d["name"]] = (any(v == "OK" for v in tests.values()), tests)
+    return out
 
 
 def parse_queries(text: str) -> list[str]:

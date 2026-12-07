@@ -133,6 +133,8 @@ def split_sections(tokens: list[str]) -> list[list[str]]:
     for t in tokens:
         if t == "--new":
             sections.append([])
+        elif t.startswith("--new="):                # zapret2: --new=ИМЯ — новый профиль с именем
+            sections.append([f"--name={t.split('=', 1)[1]}"])
         else:
             sections[-1].append(t)
     return [s for s in sections if s] or [[]]
@@ -190,7 +192,8 @@ def validate_template(template: str, bin_dir: Path, lists_dir: Path, engine: int
         for n, sec in enumerate(secs, 1):
             if not any(t.startswith(("--filter-", "--wf-")) for t in sec):
                 problems.append(f"секция {n}: нет фильтра (--filter-tcp / --filter-udp)")
-            if not any(t.startswith("--dpi-desync") for t in sec):
+            if not any(t.startswith("--dpi-desync") for t in sec) and                     not any(t.startswith("--hostlist-domains=") for t in sec):
+                # секция «только для этих адресов» без приёма — законный пропуск без обхода
                 problems.append(f"секция {n}: не задан метод обхода (--dpi-desync=...)")
     lua_dir = bin_dir.parent / "lua"
     for m in re.finditer(r"%(BIN|LISTS|LUA)%([^\"\s]+)", template, flags=re.I):

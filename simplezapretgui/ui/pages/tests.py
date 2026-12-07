@@ -15,11 +15,12 @@ from ...core.paths import TARGETS_FILE
 from ...core.tester import (TARGET_INFO, TestRunner, ensure_targets_file, parse_targets, resource_targets)
 from .. import icons, theme
 from ..widgets import (RowDelegate, Segmented, button, card, flow, hbox, label, paint_battery, run_bg,
-                       setup_rows, vbox)
+                       search_field, setup_rows, vbox)
 
 RES_COLOR = {"OK": theme.OK, "UNSUP": theme.FAINT, "CUT": theme.WARN}
 RES_TEXT = {"OK": "OK", "UNSUP": "н/д", "CUT": "обрыв 16 КБ", "TIMEOUT": "нет ответа", "RESET": "сброс",
-            "SSL": "ошибка TLS", "DNS": "нет DNS", "ERROR": "ошибка"}
+            "SSL": "ошибка TLS", "DNS": "нет DNS", "ERROR": "ошибка", "CANCEL": "не проверялось",
+            "CERT": "не сайт"}
 RES_TIP = {
     "OK": "Работает: соединение установлено, данные получены.",
     "CUT": "Обрыв после ~16 КБ: соединение начинается, но провайдер его обрывает. Сайт будет "
@@ -30,6 +31,9 @@ RES_TIP = {
     "DNS": "Не удалось узнать адрес сайта: проблема с DNS, а не со стратегией. На оценку не влияет.",
     "UNSUP": "Сервер не поддерживает этот вариант протокола. Это не ошибка, на оценку не влияет.",
     "ERROR": "Другая ошибка соединения.",
+    "CANCEL": "Тест остановили раньше, чем дошла очередь до этой проверки. На оценку не влияет.",
+    "CERT": "Сертификат сервера выдан не на это имя: по этому адресу нет сайта (служебный домен) или провайдер "
+            "подменяет DNS. Стратегией обхода такое не исправить, поэтому на оценку не влияет.",
 }
 COL_TIP = {
     1: "HTTP — загрузка страницы целиком (до 40 КБ). Так видно, не обрывает ли провайдер соединение "
@@ -54,6 +58,40 @@ def ping_quality(v: str) -> tuple[str, str]:
     return theme.ERR, f"{ms} мс — медленно."
 
 
+def edit_targets_dialog(parent, ctl) -> None:
+    """Редактор стандартных целей автотеста (targets.txt)."""
+    ensure_targets_file(ctl.zap.utils_dir)
+    d = QDialog(parent)
+    d.setWindowTitle("Стандартные цели автотеста")
+    d.resize(620, 480)
+    t = QPlainTextEdit(TARGETS_FILE.read_text(encoding="utf-8", errors="ignore"))
+    t.setObjectName("code")
+    info = label('Формат: Имя = "https://host" или Имя = "PING:1.2.3.4"', "faint")
+    save = button("Сохранить", "primary")
+    reset = button("Сбросить к стандартным")
+
+    def do_save():
+        if not parse_targets(t.toPlainText()):
+            QMessageBox.warning(d, "Цели", "Не найдено ни одной цели.")
+            return
+        TARGETS_FILE.write_text(t.toPlainText(), encoding="utf-8")
+        log.ok("Цели автотеста сохранены")
+        d.accept()
+
+    def do_reset():
+        TARGETS_FILE.unlink(missing_ok=True)
+        ensure_targets_file(ctl.zap.utils_dir)
+        t.setPlainText(TARGETS_FILE.read_text(encoding="utf-8", errors="ignore"))
+
+    save.clicked.connect(do_save)
+    reset.clicked.connect(do_reset)
+    lay = QVBoxLayout(d)
+    lay.addWidget(info)
+    lay.addWidget(t)
+    lay.addLayout(hbox(reset, None, save))
+    d.exec()
+
+
 class _Bridge(QObject):
     progress = Signal(int, int, str)
     result = Signal(object)
@@ -70,6 +108,28 @@ class StrategyRows(RowDelegate):
         self.page = page
 
     def paint(self, p: QPainter, option, index):
+        if index.column() == 0:
+            super().paint(p, option, index)
+            item = self.view.topLevelItem(index.row())
+            run = getattr(self.page, "running_name", "")
+            if run and item is not None and item.data(0, Qt.UserRole) == run:
+                # работающая сейчас стратегия: зелёная точка и подпись справа
+                p.save()
+                p.setRenderHint(QPainter.Antialiasing)
+                r = QRectF(option.rect)
+                text = "работает"
+                fm = p.fontMetrics()
+                tw = fm.horizontalAdvance(text)
+                x = r.right() - tw - 10
+                p.fillRect(QRectF(x - 22, r.top() + 1, tw + 32, r.height() - 2),
+                           self._bg(option, index) or QColor(theme.SURFACE))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(theme.OK))
+                p.drawEllipse(QRectF(x - 14, r.center().y() - 3, 6, 6))
+                p.setPen(QColor(theme.OK))
+                p.drawText(QRectF(x, r.top(), tw + 4, r.height()), Qt.AlignVCenter | Qt.AlignLeft, text)
+                p.restore()
+            return
         if index.column() != 1:
             return super().paint(p, option, index)
         self.paint_background(p, option, index)
@@ -98,7 +158,7 @@ class TargetPicker(QDialog):
         lay.setSpacing(8)
         lay.addWidget(label("Отметьте сайты, доступность которых проверять при автотесте.", "muted", wrap=True))
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Поиск")
+        search_field(self.search)
         self.search.textChanged.connect(self._filter)
         self.list = QListWidget()
         sel = set(selected)

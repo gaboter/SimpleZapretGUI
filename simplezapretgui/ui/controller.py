@@ -17,8 +17,7 @@ from ..core.zapret import Status, Zapret
 from .widgets import run_bg
 
 HEALTH_TARGETS = (("Discord", "discord.com", "/", 0),
-                  ("YouTube", "www.youtube.com", "/", 40 * 1024),
-                  ("Видео YouTube", "redirector.googlevideo.com", "/", 0))
+                  ("YouTube", "www.youtube.com", "/", 40 * 1024))
 
 
 class Controller(QObject):
@@ -455,7 +454,12 @@ class Controller(QObject):
             if finished:
                 finished()
 
-        run_bg(updater.latest_version, done, fail)
+        run_bg(lambda: updater.latest_in_line(local), done, fail)
+
+    def zapret_versions(self, done: Callable[[list, dict], None]):
+        """Версии для выбора (GitHub или запасной список) и сохранённые в backups/ — в фоне."""
+        run_bg(lambda: (updater.offered_versions(), updater.backups()), lambda r: done(*r),
+               lambda _m: done(list(updater.KNOWN_VERSIONS), {}))
 
     # ------------------------------------------------------------ обновление самой программы
     def check_app_update(self, silent: bool = True, finished: Optional[Callable] = None):
@@ -506,7 +510,7 @@ class Controller(QObject):
 
         self._action(f"Загрузка SimpleZapretGUI {rel.version}...", work, "", after, finished)
 
-    def install_update(self, tag: str = "", finished: Optional[Callable] = None):
+    def install_update(self, tag: str = "", finished: Optional[Callable] = None, keep_old: bool = True):
         tag = tag or self.latest_version
 
         def work():
@@ -514,7 +518,7 @@ class Controller(QObject):
             return updater.download_and_install(
                 t, self.zap,
                 progress=lambda d, n: self.update_progress.emit(d, n),
-                progress_text=lambda s: log.busy(s))
+                progress_text=lambda s: log.busy(s), keep_old=keep_old)
 
         def after(r):
             self._after_install(r)
@@ -545,7 +549,12 @@ class Controller(QObject):
 
     # ------------------------------------------------------------ результаты тестов
     def save_result(self, r):
-        self.results.put(r.name, r.score, r.ok, r.total, self.zap.version(), r.details)
+        from ..core.knowledge import context_fingerprint
+        try:
+            ctx = context_fingerprint(self.zap)
+        except Exception:  # noqa: BLE001
+            ctx = None
+        self.results.put(r.name, r.score, r.ok, r.total, self.zap.version(), r.details, ctx)
         self.strategies_changed.emit()
 
     def set_busy_external(self, text: str):

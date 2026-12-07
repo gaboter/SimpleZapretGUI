@@ -127,6 +127,68 @@ def latest_version() -> str:
     raise ZapretError("не удалось получить версию с GitHub: " + "; ".join(errors))
 
 
+# Версии, которые предлагаются в выборе: последняя 1.x (ядро winws) и 2.x (ядро winws2).
+# Всё в приложении проверено и настроено под эти две; список уточняется по GitHub, это — запасной.
+KNOWN_VERSIONS = ("2.0.0", "1.10.4")
+API_RELEASES = f"https://api.github.com/repos/{REPO}/releases?per_page=60"
+
+
+def _major(v: str) -> int:
+    try:
+        return int(version_tuple(v)[0])
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def offered_versions(timeout: float = 8, strict: bool = False) -> list[str]:
+    """Версии zapret для выбора: последняя стабильная 2.x и последняя 1.x (из GitHub, иначе KNOWN_VERSIONS).
+    strict — при недоступном GitHub бросить ошибку вместо запасного списка."""
+    best: dict[int, str] = {}
+    try:
+        data = json.loads(http_get(API_RELEASES, timeout=timeout, accept="application/vnd.github+json"))
+        for r in data:
+            tag = str(r.get("tag_name", "")).strip()
+            if not tag or r.get("draft") or r.get("prerelease"):
+                continue
+            m = _major(tag)
+            if m in (1, 2) and (m not in best or is_newer(tag, best[m])):
+                best[m] = tag
+    except Exception as e:  # noqa: BLE001
+        log.detail(f"список релизов zapret недоступен: {e}")
+        if strict:
+            raise ZapretError(f"список релизов недоступен: {e}") from e
+    return [best.get(m) or k for m, k in ((2, KNOWN_VERSIONS[0]), (1, KNOWN_VERSIONS[1]))]
+
+
+def latest_in_line(local: str) -> str:
+    """Последняя версия той же линейки, что установлена (1.x остаётся на 1.x — переход на 2.x только
+    по выбору пользователя). Без установленной — самая новая."""
+    try:
+        offered = offered_versions(strict=True)
+    except ZapretError:
+        if _major(local) not in (-1, 2):
+            raise
+        return latest_version()
+    same = [v for v in offered if _major(v) == _major(local)]
+    return same[0] if same else offered[0]
+
+
+def backups() -> dict[str, Path]:
+    """Сохранённые прошлые версии: {версия: папка} (самая свежая копия каждой версии)."""
+    out: dict[str, Path] = {}
+    if not BACKUP_DIR.exists():
+        return out
+    for p in sorted((p for p in BACKUP_DIR.glob("zapret-*") if p.is_dir()), key=lambda p: p.stat().st_mtime):
+        try:
+            _find_root(p)
+        except ZapretError:
+            continue
+        v = read_version(p)
+        if v:
+            out[v] = p
+    return out
+
+
 def release_sources(tag: str) -> list[tuple[str, str, str]]:
     """Откуда можно скачать zapret: [(название, ссылка, sha256 или "")], от лучшего к запасному.
 
@@ -251,8 +313,11 @@ class Snapshot:
 
 
 def install_release(src_root: Path, zap: Zapret, lists_overrides: Optional[Path] = None,
-                    progress_text: Callable[[str], None] = lambda s: None) -> dict:
-    """Ставит zapret из распакованной папки src_root в zap.root c переносом настроек."""
+                    progress_text: Callable[[str], None] = lambda s: None, keep_old: bool = True) -> dict:
+    """Ставит zapret из распакованной папки src_root в zap.root c переносом настроек.
+
+    keep_old=False — после успешной установки прошлая версия удаляется (иначе остаётся в backups/
+    и её можно вернуть из списка версий без загрузки)."""
     target = zap.root
     had_old = zap.installed()
     snap = Snapshot(zap) if had_old else None
@@ -311,6 +376,8 @@ def install_release(src_root: Path, zap: Zapret, lists_overrides: Optional[Path]
                 except Exception:
                     pass
         raise
+    if backup and not keep_old:
+        shutil.rmtree(backup, ignore_errors=True)
     _cleanup_backups()
     shutil.rmtree(src_root.parent if src_root.parent.name.startswith("extract-") else src_root,
                   ignore_errors=True)
@@ -384,13 +451,17 @@ def _cleanup_backups(keep: int = 2) -> None:
 
 
 def download_and_install(tag: str, zap: Zapret, progress: Optional[Progress] = None,
-                         progress_text: Callable[[str], None] = lambda s: None) -> dict:
+                         progress_text: Callable[[str], None] = lambda s: None, keep_old: bool = True) -> dict:
+    saved = backups().get(tag)
+    if saved is not None and tag != zap.version():
+        progress_text(f"Возврат сохранённой версии {tag}...")
+        return install_from_backup(saved, zap, progress_text, keep_old)
     zpath = TEMP_DIR / f"zapret-{tag}.zip"
     download_release(tag, zpath, progress, progress_text)
     progress_text("Распаковка...")
     root = extract_zip(zpath)
     try:
-        return install_release(root, zap, progress_text=progress_text)
+        return install_release(root, zap, progress_text=progress_text, keep_old=keep_old)
     finally:
         zpath.unlink(missing_ok=True)
 
@@ -406,6 +477,17 @@ def install_from_folder(folder: Path, zap: Zapret, progress_text=lambda s: None)
     shutil.copytree(src, tmp, ignore=shutil.ignore_patterns(".git"))
     # пользовательские файлы из импортируемой папки тоже сохраняем
     return install_release(tmp, zap, progress_text=progress_text)
+
+
+def install_from_backup(folder: Path, zap: Zapret, progress_text=lambda s: None,
+                        keep_old: bool = True) -> dict:
+    """Вернуть версию из backups/. Пользовательские данные берутся из текущей установки, как при обновлении."""
+    src = _find_root(folder)
+    tmp = TEMP_DIR / f"extract-{int(time.time())}" / "zapret"
+    shutil.copytree(src, tmp)
+    r = install_release(tmp, zap, progress_text=progress_text, keep_old=keep_old)
+    shutil.rmtree(folder, ignore_errors=True)       # эта версия снова стоит — копия больше не нужна
+    return r
 
 
 def current_version(root: Path = ZAPRET_DIR) -> str:

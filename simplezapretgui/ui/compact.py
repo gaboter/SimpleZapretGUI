@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu,
                                QMessageBox, QProgressBar, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
@@ -20,13 +20,12 @@ from . import icons, theme
 from .controller import Controller
 from .session import is_session_ending
 from .taskbar import TaskbarProgress
-from .widgets import Dot, PowerButton, StrategyCombo, button, flow, hbox, label
+from .switch import PowerButton
+from .widgets import Dot, StrategyCombo, button, flow, hbox, label, set_enabled, vbox
 
 WIDTH = 380
-SOURCE_TEXT = {"app": "сеанс", "service": "служба", "external": "запущен вне приложения"}
 HEALTH = [("Discord", "Discord", "Открывается ли discord.com"),
-          ("YouTube", "YouTube", "Загружается ли страница YouTube целиком (провайдеры часто обрывают её после 16 КБ)"),
-          ("Видео YouTube", "видео", "Доступен ли сервер видеопотока YouTube — без него видео не воспроизводится")]
+          ("YouTube", "YouTube", "Загружается ли страница YouTube целиком (провайдеры часто обрывают её после 16 КБ)")]
 HEALTH_TEXT = {"OK": "доступен", "CUT": "обрыв после 16 КБ", "TIMEOUT": "нет ответа", "RESET": "сброс",
                "SSL": "ошибка TLS", "DNS": "нет DNS", "ERROR": "ошибка", "UNSUP": "н/д"}
 
@@ -140,28 +139,35 @@ class CompactWindow(QMainWindow):
         # --- шапка: только настройки (название и так в заголовке окна)
         gear = tool("cog", "Настройки и все инструменты", size=18, box=32)
         gear.clicked.connect(lambda: self.open_full())
+        self.gear = gear
         body.addLayout(hbox(None, gear, spacing=8))
 
-        # --- обновления: короткие плашки
+        # --- уведомления (плашки обновлений и предупреждения) — поверх пустого места между шапкой
+        # и свичом, вне раскладки: появляясь, они не сдвигают кнопку и всё, что под ней
+        self.top_area = QWidget(root)
+        ta = QVBoxLayout(self.top_area)
+        ta.setContentsMargins(0, 0, 0, 0)
+        ta.setSpacing(6)
         self.zap_pill = Pill(self._update_zapret)
         self.app_pill = Pill(self._update_app)
-        body.addWidget(self.zap_pill)
-        body.addWidget(self.app_pill)
-
-        # --- предупреждения
+        ta.addWidget(self.zap_pill)
+        ta.addWidget(self.app_pill)
         self.notices = QVBoxLayout()
         self.notices.setSpacing(6)
-        body.addLayout(self.notices)
+        ta.addLayout(self.notices)
+        self.top_area.installEventFilter(self)
         body.addStretch(1)
 
         # --- центр
         self.top_title = label("zapret не установлен", "h2")
         self.top_title.setAlignment(Qt.AlignCenter)
-        self.power = PowerButton(156)
+        self.power = PowerButton(128)
         self.power.clicked.connect(self._toggle)
         self.state_title = label("Отключено", "h2")
         self.state_title.setAlignment(Qt.AlignCenter)
         self.state_title.setWordWrap(True)
+        self.state_title.setMinimumHeight(self.state_title.sizeHint().height())   # пустой — место остаётся
+        # пояснение под заголовком — только для редких состояний (служба остановлена и т. п.)
         self.state_sub = label("", "muted", wrap=True)
         self.state_sub.setAlignment(Qt.AlignCenter)
         self.combo = StrategyCombo()
@@ -178,7 +184,7 @@ class CompactWindow(QMainWindow):
                                   tip="Если не скачивается: укажите скачанный zip или распакованную папку zapret")
         self.alt_install.clicked.connect(self._alt_menu)
         for w in (self.q_discord, self.autotest, self.alt_install):
-            w.setStyleSheet("font-size:12px;")
+            w.setStyleSheet("font-size:14px;")
         body.addWidget(self.top_title)
         body.addLayout(hbox(None, self.power, None))
         body.addWidget(self.state_title)
@@ -195,9 +201,10 @@ class CompactWindow(QMainWindow):
         for key, short, tip in HEALTH:
             d = Dot(size=7)
             t = QLabel(short)
-            t.setStyleSheet(f"color:{theme.FAINT}; font-size:11px;")
+            t.setStyleSheet(f"color:{theme.FAINT}; font-size:13px;")
             w = QWidget()
-            w.setLayout(hbox(d, t, spacing=4))
+            # точка — по середине строчных букв, а не по геометрическому центру строки (там она выше текста)
+            w.setLayout(hbox(vbox(d, margins=(0, 2, 0, 0)), t, spacing=4))
             w.setToolTip(tip)
             self.health[key] = (d, w, tip)
             cells.append(w)
@@ -267,12 +274,12 @@ class CompactWindow(QMainWindow):
         return self.full
 
     def run_test(self, names):
-        f = self.open_full("tests")
-        f.pages["tests"].run(names)
+        f = self.open_full("strategies")
+        f.pages["strategies"].run(names)
 
     def run_diag(self):
-        f = self.open_full("service")
-        f.pages["service"].run_diagnostics()
+        f = self.open_full("settings")
+        f.pages["settings"].run_diagnostics()
 
     # ------------------------------------------------------------ данные
     def reload(self):
@@ -300,10 +307,11 @@ class CompactWindow(QMainWindow):
         self.autotest.setVisible(installed and not getattr(self, "_tested", True) and not self.ctl.testing)
         self.alt_install.setVisible(not installed and not busy)
         self.health_row.setVisible(installed)
-        self.power.setEnabled(not busy)
+        set_enabled(self.power, not busy, f"подождите: {busy}")
         self.state_title.setStyleSheet("")
         if busy:
-            self.power.set_state("busy")
+            # пока zapret не установлен, занятость — это его загрузка и установка
+            self.power.set_state("busy" if installed else "installing")
             self.state_title.setText(busy.replace("...", "…"))
             self.state_sub.setText("")
         elif not installed:
@@ -314,11 +322,11 @@ class CompactWindow(QMainWindow):
         elif st.running:
             ext = st.source == "external"
             self.power.set_state("external" if ext else "on")
-            self.state_title.setText("Обход работает" if not ext else "Работает вне приложения")
-            parts = [SOURCE_TEXT.get(st.source, "")]
+            title = "Работает вне приложения" if ext else "Обход работает"
             if st.started_at:
-                parts.append(fmt_uptime(time.time() - st.started_at))
-            self.state_sub.setText("  ·  ".join(p for p in parts if p))
+                title += f" — {fmt_uptime(time.time() - st.started_at)}"
+            self.state_title.setText(title)
+            self.state_sub.setText("")
         elif st.service_exists and st.service_state not in ("RUNNING", ""):
             self.power.set_state("error" if st.service_state == "STOP_PENDING" else "off")
             self.state_title.setText("Отключено")
@@ -334,7 +342,8 @@ class CompactWindow(QMainWindow):
                 self.combo.blockSignals(True)          # только отображение, без перезапуска
                 self.combo.setCurrentIndex(i)
                 self.combo.blockSignals(False)
-        self.combo.setEnabled(installed and not busy)
+        set_enabled(self.combo, installed and not busy,
+                    f"подождите: {busy}" if busy else "zapret не установлен")
         ver = st.version or (self.ctl.zap.version() if installed else "")
         self.zap_ver.setText(f"zapret {ver}" if ver else "zapret не установлен")
         self._render_notices(st)
@@ -374,10 +383,46 @@ class CompactWindow(QMainWindow):
         QTimer.singleShot(0, self._fit_height)
 
     def _fit_height(self):
-        """Окно растёт вниз, только если не хватает места предупреждениям."""
-        need = max(560, self.centralWidget().sizeHint().height())
-        if self.height() < need:
-            self.resize(WIDTH, need)
+        """Ставит уведомления под шапку. Если они не помещаются над свичом — окно растёт вниз
+        (центр окна при этом сдвигается на половину прироста, поэтому прирост вдвое больше нахлёста)."""
+        root = self.centralWidget()
+        root.layout().activate()                 # геометрия после последнего resize, иначе окно «растёт» дважды
+        area = self.top_area
+        left, right = 18, 12
+        top = self.gear.mapTo(root, self.gear.rect().bottomLeft()).y() + 8
+        w = root.width() - left - right
+        h = area.layout().totalHeightForWidth(w) if area.layout().hasHeightForWidth() else area.sizeHint().height()
+        visible = (not self.zap_pill.isHidden() or not self.app_pill.isHidden()
+                   or self.notices.count() > 0)
+        area.setVisible(visible)
+        area.setGeometry(left, top, w, h)
+        area.raise_()
+        if self.height() != getattr(self, "_want_h", self.height()):
+            return                                   # ждём прошлый resize
+        anchor = self.top_title if self.top_title.isVisible() else self.power
+        anchor_y = anchor.mapTo(root, anchor.rect().topLeft()).y()
+        overlap = (top + h + 12 - anchor_y) if visible else -10_000
+        base = getattr(self, "_base_h", None)
+        if overlap > 0:
+            if base is None:
+                self._base_h = self.height()         # к этой высоте вернёмся, когда уведомления закроют
+            self._want_h = self.height() + 2 * overlap
+            self.resize(WIDTH, self._want_h)
+        elif base is not None and self.height() > base:
+            self._want_h = max(base, self.height() - 2 * (-overlap))
+            if self._want_h == base:
+                self._base_h = None
+            self.resize(WIDTH, self._want_h)
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "top_area", None) and ev.type() == QEvent.LayoutRequest:
+            QTimer.singleShot(0, self._fit_height)
+        return super().eventFilter(obj, ev)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "top_area"):
+            QTimer.singleShot(0, self._fit_height)
 
     # ------------------------------------------------------------ доступность
     def _health_checking(self, on: bool):
@@ -429,6 +474,7 @@ class CompactWindow(QMainWindow):
         self.ctl.install_app_update(rel, lambda: self.app_pill.btn.set_loading(False))
 
     def _progress(self, done: int, total: int):
+        self.power.set_progress(done / total if total > 0 else None)
         if total <= 0 and done <= 0:
             self.bar.hide()
             return

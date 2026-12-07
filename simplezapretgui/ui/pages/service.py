@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QComboBox, QLineEdit, QMessageBox, QScrollArea, Q
 from ...core import diagnostics, log
 from .. import icons, theme
 from ..widgets import (CardGrid, Dot, Segmented, StrategyCombo, Switch, button, card, flow, hbox, label,
-                       run_bg, vbox)
+                       run_bg, set_enabled, vbox)
 
 STATE_RU = {"RUNNING": "работает", "STOPPED": "остановлена", "STOP_PENDING": "зависла при остановке",
             "START_PENDING": "запускается", "": "не установлена"}
@@ -26,26 +26,31 @@ def section(title: str, hint: str = ""):
 
 
 class ServicePage(QWidget):
-    def __init__(self, ctl):
+    def __init__(self, ctl, embedded: bool = False):
+        """embedded — часть общей страницы «Настройки»: без своей прокрутки и заголовка страницы."""
         super().__init__()
         self.setObjectName("page")
         self.ctl = ctl
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inner = QWidget()
-        inner.setObjectName("page")
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
-        self.search_root, self.search_scroll = inner, scroll      # для поиска (Ctrl+F)
-        root = QVBoxLayout(inner)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(12)
-        root.addWidget(label("Сервис", "h1"))
-        root.addWidget(label("Всё, что умеет service.bat, — без консоли. Состояние обновляется "
-                             "в реальном времени.", "muted", wrap=True))
+        if embedded:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(12)
+            root.addWidget(label("Сервис", "h2"))
+        else:
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            inner = QWidget()
+            inner.setObjectName("page")
+            scroll.setWidget(inner)
+            outer.addWidget(scroll)
+            self.search_root, self.search_scroll = inner, scroll      # для поиска (Ctrl+F)
+            root = QVBoxLayout(inner)
+            root.setContentsMargins(24, 20, 24, 20)
+            root.setSpacing(12)
+            root.addWidget(label("Сервис", "h1"))
         grid = CardGrid(min_card_width=380)     # столбцов столько, сколько помещается по ширине
         root.addWidget(grid)
 
@@ -208,7 +213,8 @@ class ServicePage(QWidget):
         self.svc_strategy.setText(txt)
         self.svc_strategy.setVisible(bool(txt))
         self.wd_state.setText(f"Драйвер WinDivert: {st.windivert_state.lower() or 'не загружен'}")
-        self.svc_remove.setEnabled(st.service_exists or st.running or bool(st.windivert_state))
+        set_enabled(self.svc_remove, st.service_exists or st.running or bool(st.windivert_state),
+                    "удалять нечего: службы нет, обход не запущен, драйвер WinDivert не загружен")
         self.svc_install.setText("Переустановить" if st.service_exists else "Установить")
 
     # ------------------------------------------------------------ действия

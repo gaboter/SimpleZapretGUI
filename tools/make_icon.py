@@ -1,4 +1,4 @@
-"""Генерирует assets/icon.ico из логотипа приложения (запускается перед сборкой)."""
+"""Генерирует assets/icon.ico — свич обхода во включённом положении (запускается перед сборкой)."""
 import os
 import sys
 from pathlib import Path
@@ -11,14 +11,16 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from PIL import Image  # noqa: E402
 
 app = QApplication([])
-from simplezapretgui.ui import icons  # noqa: E402
+from simplezapretgui.ui.switch import switch_pixmap  # noqa: E402
 
 out = ROOT / "assets"
 out.mkdir(exist_ok=True)
-tmp = out / "_icon256.png"
-icons.logo_pixmap(256).save(str(tmp))
-im = Image.open(tmp).convert("RGBA")
-im.save(out / "icon.ico", sizes=[(s, s) for s in (256, 128, 64, 48, 32, 16)])
-im.close()
-tmp.unlink()
+# каждый размер рисуется отдельно (а не уменьшается из 256) — так тонкие линии остаются чёткими
+frames = []
+for size in (256, 128, 64, 48, 32, 24, 16):
+    tmp = out / f"_icon{size}.png"
+    switch_pixmap(size, "on").save(str(tmp))
+    frames.append(Image.open(tmp).convert("RGBA"))
+    tmp.unlink()
+frames[0].save(out / "icon.ico", sizes=[f.size for f in frames], append_images=frames[1:])
 print("assets/icon.ico created")

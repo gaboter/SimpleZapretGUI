@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QRegularExpression, Qt, QUrl
+from PySide6.QtCore import QRegularExpression, Qt, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QSyntaxHighlighter, QTextCharFormat,
                            QTextCursor)
-from PySide6.QtWidgets import (QDialog, QInputDialog, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QInputDialog, QListWidget, QListWidgetItem,
                                QMenu, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
                                QLineEdit)
 
@@ -16,7 +16,7 @@ from ...core.strategy import (build_bat, editor_to_template, safe_filename, temp
                               tokenize, validate_template)
 from .. import icons, theme
 from ..widgets import (ROLE_NAME, ROLE_SCORE, ROLE_STALE, ROLE_USER, StrategyDelegate, button, card,
-                       flow, hbox, label)
+                       flow, hbox, label, search_field, set_enabled)
 
 GUIDES = [
     ("Как подбирать стратегии", "https://github.com/Flowseal/zapret-discord-youtube#readme",
@@ -212,6 +212,8 @@ class ArgsHighlighter(QSyntaxHighlighter):
 
 
 class StrategiesPage(QWidget):
+    opened = Signal(str, bool)          # открыта стратегия (имя, своя ли); "" — новая, ещё не сохранена
+
     def __init__(self, ctl, go_to, run_test):
         super().__init__()
         self.setObjectName("page")
@@ -256,7 +258,7 @@ class StrategiesPage(QWidget):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 8, 0)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Поиск стратегии")
+        search_field(self.search)
         self.search.textChanged.connect(self._filter)
         self.list = QListWidget()
         self.list.setItemDelegate(StrategyDelegate(self.list))
@@ -294,24 +296,22 @@ class StrategiesPage(QWidget):
         ins_snip.clicked.connect(self._snippet_menu)
         ins_param = button("Параметр", icon=icons.icon("sliders"))
         ins_param.clicked.connect(self._param_menu)
-        preview = button("Команда", tip="Показать итоговую команду winws")
-        preview.clicked.connect(self._preview)
-
         self.save_b = button("Сохранить", "primary", icons.icon("save", "#06111D"))
         self.save_b.clicked.connect(self._save)
-        test_b = button("Протестировать", icon=icons.icon("gauge"))
-        test_b.clicked.connect(self._test)
-        run_b = button("Запустить", icon=icons.icon("play", theme.OK))
-        run_b.clicked.connect(self._run)
+        self.test_b = button("Протестировать", icon=icons.icon("gauge"))
+        self.test_b.clicked.connect(self._test)
+        self.run_b = button("Запустить", icon=icons.icon("play", theme.OK))
+        self.run_b.clicked.connect(self._run)
 
         rl.addLayout(hbox(self.name_edit, self.kind, spacing=10))
-        rl.addWidget(flow(ins_snip, ins_param, preview, spacing=6))
-        rl.addWidget(label("Один параметр в строке. Строка «--new» начинает новую секцию. "
-                           "Переменные %BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, "
-                           "%YoutubeWSOptions%, %YoutubeWSProfile% подставляются автоматически.", "faint", wrap=True))
+        rl.addWidget(flow(ins_snip, ins_param, spacing=6))
+        hint = label("Один параметр в строке, «--new» начинает секцию", "faint", wrap=True)
+        hint.setToolTip("Переменные %BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, %YoutubeWSOptions%, "
+                        "%YoutubeWSProfile% подставляются автоматически")
+        rl.addWidget(hint)
         rl.addWidget(self.editor, 1)
         rl.addWidget(self.problems)
-        rl.addWidget(flow(run_b, test_b, self.save_b, spacing=6, align_right=True))
+        rl.addWidget(flow(self.run_b, self.test_b, self.save_b, spacing=6, align_right=True))
         self.editor.setPlaceholderText("Пустая стратегия.\n\nДобавьте секции кнопкой «Секция-шаблон» или "
                                        "впишите параметры winws — по одному в строке.\n"
                                        "Строка --new начинает новую секцию.")
@@ -326,6 +326,8 @@ class StrategiesPage(QWidget):
 
         ctl.strategies_changed.connect(self.reload)
         ctl.installed_changed.connect(lambda _: self.reload())
+        ctl.status_changed.connect(lambda _st: self._update_run())
+        ctl.busy_changed.connect(lambda *_: self._update_run())
         self.reload()
 
     def resizeEvent(self, e):
@@ -405,9 +407,11 @@ class StrategiesPage(QWidget):
         self.editor.blockSignals(True)
         self.editor.setPlainText(template_to_editor(s.template) if not s.error else f"# Ошибка: {s.error}")
         self.editor.blockSignals(False)
-        self.del_b.setEnabled(s.user)
+        set_enabled(self.del_b, s.user, "встроенную стратегию удалить нельзя — она приходит с zapret")
         self.dirty = False
         self._validate()
+        self._update_run()
+        self.opened.emit(s.name, s.user)
 
     def _menu(self, pos):
         it = self.list.itemAt(pos)
@@ -472,20 +476,6 @@ class StrategiesPage(QWidget):
             a = m.addAction(f"{p}    —  {desc}")
             a.triggered.connect(lambda _=False, x=p: self._insert(x, False))
         m.exec(self.sender().mapToGlobal(self.sender().rect().bottomLeft()))
-
-    def _preview(self):
-        tpl = editor_to_template(self.editor.toPlainText())
-        from ...core.strategy import resolve
-        cmd = f'"{self.ctl.zap.winws}" ' + resolve(tpl, self.ctl.zap.context())
-        d = QDialog(self)
-        d.setWindowTitle("Итоговая команда")
-        d.resize(760, 360)
-        t = QPlainTextEdit(cmd)
-        t.setObjectName("code")
-        t.setReadOnly(True)
-        lay = QVBoxLayout(d)
-        lay.addWidget(t)
-        d.exec()
 
     # ------------------------------------------------------------ сохранение
     def _save(self) -> bool:
@@ -555,11 +545,13 @@ class StrategiesPage(QWidget):
         self.editor.blockSignals(True)
         self.editor.setPlainText("")
         self.editor.blockSignals(False)
-        self.del_b.setEnabled(False)
+        set_enabled(self.del_b, False, "стратегия ещё не сохранена")
         self.dirty = False
         self._validate()
+        self._update_run()
         self.name_edit.setFocus()
         self.name_edit.selectAll()
+        self.opened.emit("", True)
 
     def _duplicate(self):
         if not self.current:
@@ -603,12 +595,38 @@ class StrategiesPage(QWidget):
                 return
             self.run_test([self.current])
 
+    def is_running(self) -> bool:
+        st = self.ctl.status
+        return bool(self.current and st.running and st.strategy == self.current)
+
+    def _update_run(self):
+        """«Запустить» у открытой стратегии становится «Остановить», если она сейчас работает."""
+        running = self.is_running()
+        if running:
+            self.run_b.setText("Остановить")
+            self.run_b.set_base_icon(icons.icon("stop", theme.ERR))
+        else:
+            self.run_b.setText("Запустить")
+            self.run_b.set_base_icon(icons.icon("play", theme.OK))
+        s = self.ctl.zap.strategy(self.current) if self.current else None
+        busy = self.ctl.busy
+        why = ("zapret не установлен" if not self.ctl.zap.installed()
+               else "сначала сохраните стратегию" if not self.current
+               else f"стратегия с ошибкой: {s.error}" if s is not None and s.error and not running
+               else "идёт автотест" if self.ctl.testing
+               else f"подождите: {busy}" if busy else "")
+        set_enabled(self.run_b, not why, why)
+        set_enabled(self.test_b, not why, why)
+
     def _run(self):
-        if self.current:
-            if self.dirty and not self._save():
-                return
-            self.ctl.connect(self.current)
-            self.go_to("home")
+        if not self.current:
+            return
+        if self.is_running():
+            self.ctl.disconnect()
+            return
+        if self.dirty and not self._save():
+            return
+        self.ctl.connect(self.current)
 
 
 def icons_label(name: str, color: str = theme.ACCENT):

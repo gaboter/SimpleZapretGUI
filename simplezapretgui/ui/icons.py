@@ -47,9 +47,11 @@ _P = {
     "broom": '<path d="M14 4l6 6M12.5 5.5l6 6-3 3-6-6z"/><path d="M9.5 8.5L4 14l6 6 5.5-5.5"/><path d="M6 16l2 2"/>',
     "external": '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     "chevron": '<path d="M6 9l6 6 6-6"/>',
+    "chevron_left": '<path d="M15 6l-6 6 6 6"/>',
     "chevron_up": '<path d="M6 15l6-6 6 6"/>',
     "wand": ('<path d="M4 20L14.5 9.5"/><path d="M13 8l3 3"/><path d="M17 3v3M15.5 4.5h3"/>'
              '<path d="M20 9.5v2M19 10.5h2"/><path d="M9.5 3.5v2M8.5 4.5h2"/>'),
+    "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     "close": '<path d="M6 6l12 12M18 6L6 18"/>',
     "shield": '<path d="M12 3l7 3v5c0 4.3-3 7.5-7 9-4-1.5-7-4.7-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
 }
@@ -117,8 +119,11 @@ def logo_pixmap(size: int, arrow: str = LOGO_ON, progress: Optional[float] = Non
 
 
 def app_icon(arrow: Optional[str] = None, progress: Optional[float] = None) -> QIcon:
-    """Иконка окна/трея: стрелка окрашена по состоянию обхода."""
+    """Иконка окна/трея — свич обхода: LOGO_OFF — выключен (крест слева), LOGO_ON — включён
+    (глобус справа), другой цвет — включён вне приложения. progress — ход автотеста по дорожке."""
+    from .switch import switch_pixmap
+    state = "off" if (arrow or LOGO_OFF) == LOGO_OFF else "on" if arrow == LOGO_ON else "external"
     ic = QIcon()
     for s in (16, 20, 24, 32, 48, 64, 128, 256):
-        ic.addPixmap(logo_pixmap(s, arrow or LOGO_ON, progress))
+        ic.addPixmap(switch_pixmap(s, state, progress))
     return ic

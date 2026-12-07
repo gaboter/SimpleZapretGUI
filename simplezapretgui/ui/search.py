@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QLi
                                QWidget)
 
 from . import icons, theme
-from .widgets import button, label
+from .widgets import button, label, set_enabled
 
 HL_BG = "#5A4716"          # фон найденного текста
 HL_CUR_BG = "#F0B44C"      # фон текущего совпадения
@@ -89,9 +89,11 @@ class FindBar(QFrame):
     """Панель поиска. pages: [(ключ, страница)] — у страницы есть search_root и search_scroll."""
 
     def __init__(self, pages: list[tuple[str, QWidget]], go_to: Callable[[str], None],
-                 current_page: Callable[[], str]):
+                 current_page: Callable[[], str], persistent: bool = False):
+        """persistent — строка поиска всегда на виду (в шапке страницы), Esc только очищает её."""
         super().__init__()
-        self.setObjectName("findbar")
+        self.persistent = persistent
+        self.setObjectName("searchline" if persistent else "findbar")
         self.pages = pages
         self.go_to = go_to
         self.current_page = current_page
@@ -107,7 +109,7 @@ class FindBar(QFrame):
         ic = QLabel()
         ic.setPixmap(icons.pixmap("search", theme.MUTED, 16))
         self.edit = QLineEdit()
-        self.edit.setPlaceholderText("Найти в настройках и сервисе")
+        self.edit.setPlaceholderText("Поиск…")
         self.edit.setClearButtonEnabled(True)
         self.edit.installEventFilter(self)
         self.count = label("", "faint")
@@ -137,7 +139,15 @@ class FindBar(QFrame):
         self._repaint = QTimer(self)
         self._repaint.setInterval(200)
         self._repaint.timeout.connect(self._update_layers)
-        self.hide()
+        if persistent:
+            lay.setContentsMargins(0, 0, 0, 0)
+            for w in (self.count, self.prev_b, self.next_b):
+                w.hide()
+            self.close_b.hide()
+            ic.hide()
+            self.edit.addAction(icons.icon("search", theme.MUTED), QLineEdit.LeadingPosition)
+        else:
+            self.hide()
 
     # ------------------------------------------------------------ открытие / закрытие
     def open_bar(self):
@@ -151,7 +161,11 @@ class FindBar(QFrame):
         self._clear()
         self.matches, self.index = [], -1
         self._repaint.stop()
-        self.hide()
+        if self.persistent:
+            self.edit.clear()
+            self._show_count()
+        else:
+            self.hide()
 
     def eventFilter(self, obj, ev):
         if obj is self.edit and ev.type() == QEvent.KeyPress:
@@ -316,8 +330,12 @@ class FindBar(QFrame):
             self.count.setStyleSheet(f"color:{theme.MUTED}; font-size:12px;")
         found = bool(self.matches) or not self.edit.text().strip()
         self.edit.setStyleSheet("" if found else f"border-color:{theme.ERR};")
-        self.prev_b.setEnabled(len(self.matches) > 1)
-        self.next_b.setEnabled(len(self.matches) > 1)
+        set_enabled(self.prev_b, len(self.matches) > 1, "совпадение одно" if self.matches else "совпадений нет")
+        set_enabled(self.next_b, len(self.matches) > 1, "совпадение одно" if self.matches else "совпадений нет")
+        if self.persistent:                       # стрелки и счётчик — только когда что-то ищем
+            on = bool(self.edit.text().strip())
+            for w in (self.count, self.prev_b, self.next_b):
+                w.setVisible(on)
 
     def _clear(self):
         """Вернуть исходный текст подписям (если приложение не успело его обновить само)."""

@@ -97,12 +97,16 @@ def translate_section(tokens: list[str], blobs: dict[str, str]) -> list[str]:
     rep_s = f":repeats={rep}" if rep.isdigit() and int(rep) > 1 else ""
     fool = [FOOL_V2[f] for f in opts.get("fooling", "").split(",") if f in FOOL_V2]
     if opts.get("autottl"):
-        fool.append(f"ip_autottl=-{opts['autottl'].lstrip('-')},3-20")
+        # как в zapret 1: если автоопределение TTL не удалось, фейк уходит с фиксированным TTL (по умолчанию 1)
+        d = opts["autottl"].lstrip("-")
+        t = opts.get("ttl") if opts.get("ttl", "0") != "0" else "1"
+        fool += [f"ip_ttl={t}", f"ip6_ttl={t}", f"ip_autottl=-{d},3-20", f"ip6_autottl=-{d},3-20"]
     elif opts.get("ttl") and opts["ttl"] != "0":
-        fool.append(f"ip_ttl={opts['ttl']}")
+        fool += [f"ip_ttl={opts['ttl']}", f"ip6_ttl={opts['ttl']}"]
     fool_s = "".join(":" + f for f in fool)
     ip_s = ":ip_id=zero" if ipid else ""
     pos = opts.get("split-pos", "2")
+    first_pos = pos.split(",")[0]          # fakedsplit/fakeddisorder в zapret2 берут одну позицию
     ovl = opts.get("split-seqovl", "0")
     pattern = _file_of(opts["split-seqovl-pattern"]) if opts.get("split-seqovl-pattern") else ""
     fake = _file_of(opts["fake-tls"]) if opts.get("fake-tls") else ""
@@ -117,8 +121,11 @@ def translate_section(tokens: list[str], blobs: dict[str, str]) -> list[str]:
                 ov = f":seqovl={ovl}" + (f":seqovl_pattern={blobs[pattern]}" if pattern in blobs else "")
             out.append(f"--lua-desync={mode}:pos={pos}{ov}{ip_s}")
         elif mode in _FAKED:
-            pos_s = "" if mode == "hostfakesplit" else f":pos={pos}"
-            out.append(f"--lua-desync={mode}{pos_s}{rep_s}{fool_s}{ip_s}")
+            pos_s = "" if mode == "hostfakesplit" else f":pos={first_pos}"
+            ov = ""
+            if mode != "hostfakesplit" and ovl.isdigit() and int(ovl) > 0:
+                ov = f":seqovl={ovl}" + (f":seqovl_pattern={blobs[pattern]}" if pattern in blobs else "")
+            out.append(f"--lua-desync={mode}{pos_s}{ov}{rep_s}{fool_s}{ip_s}")
         elif mode:
             out.append(f"--lua-desync={mode}{ip_s}")
     return rest + out
@@ -127,3 +134,157 @@ def translate_section(tokens: list[str], blobs: dict[str, str]) -> list[str]:
 def desync_funcs(tokens: list[str]) -> list[str]:
     """Названия Lua-приёмов секции: ['fake', 'multidisorder']."""
     return [t.split("=", 1)[1].split(":", 1)[0] for t in tokens if t.startswith("--lua-desync=")]
+
+
+def is_native(tokens: list[str]) -> bool:
+    """Вариант уже записан приёмами zapret2 (а не «кирпичиками» zapret 1.x)."""
+    return any(t.startswith("--lua-desync=") for t in tokens) and not any(t.startswith("--dpi-desync") for t in tokens)
+
+
+# ---------------------------------------------------------------- проверка вариантов
+def _args(tok: str) -> tuple[str, dict]:
+    """'--lua-desync=fake:blob=x:repeats=6:tcp_md5' → ('fake', {'blob': 'x', 'repeats': '6', 'tcp_md5': ''})."""
+    body = tok.split("=", 1)[1] if "=" in tok else tok
+    parts = body.split(":")
+    out = {}
+    for p in parts[1:]:
+        k, _, v = p.partition("=")
+        out[k] = v
+    return parts[0], out
+
+
+def _first_pos(spec: str) -> int | None:
+    first = spec.split(",")[0].strip()
+    return int(first) if first.isdigit() else None
+
+
+def valid(tokens: list[str]) -> bool:
+    """Сочетания, которые zapret2 заведомо не выполнит (ошибки Lua видны только на пакетах, а не при запуске,
+    поэтому такие варианты отсеиваем заранее, чтобы не тратить на них раунды)."""
+    for t in tokens:
+        if not t.startswith("--lua-desync="):
+            continue
+        fn, a = _args(t)
+        if fn in ("multidisorder", "fakeddisorder") and a.get("seqovl", "0").isdigit()                 and int(a.get("seqovl", "0")) > 0:
+            # у «обратных» нарезок seqovl должен быть меньше первой позиции — иначе zapret2 молча его
+            # отменяет, и вариант совпадает с уже проверенным без перекрытия
+            p = _first_pos(a.get("pos", "2"))
+            if p is not None and int(a["seqovl"]) >= p:
+                return False
+    return True
+
+
+# ---------------------------------------------------------------- собственные приёмы zapret2
+# То, чего в zapret 1.x не было или что подбор раньше не перебирал: цепочки из нескольких фейков,
+# фейк из настоящего ClientHello с подменой имени (tls_mod), фейк с «разрешённым» доменом (hostfakesplit),
+# новые искажения (tcp_ts_up, tcp_seq=2). Значения — те же, что в стратегиях zapret-discord-youtube 2.x.
+SNIS = ("www.google.com", "ya.ru")
+HOSTS = ("www.google.com", "ya.ru", "mail.ru", "ozon.ru")
+FOOL_SETS = {
+    "badseq": "tcp_seq=-10000:tcp_ack=-66000",
+    "ts": "tcp_ts=-600000",
+    "seq2": "tcp_seq=2:tcp_ack=-66000:tcp_ts_up",
+    "seq1000": "tcp_seq=1000:tcp_ack=-66000:tcp_ts_up",
+}
+FOOL_TEXT = {"badseq": "неверный номер пакета", "ts": "старая метка времени",
+             "seq2": "сдвиг номера + метка времени вверх", "seq1000": "сдвиг номера 1000 + метка вверх"}
+FUNC_TEXT = {"fake": "фейк", "multisplit": "нарезка", "multidisorder": "нарезка в обратном порядке",
+             "fakedsplit": "нарезка с фейками", "fakeddisorder": "обратная нарезка с фейками",
+             "hostfakesplit": "подмена имени сайта", "syndata": "данные в SYN"}
+GLOBAL_BLOBS = ("--blob=zero4:0x00000000",)      # пустой фейк, на который ссылаются цепочки
+
+
+def _fools(ts_enabled: bool) -> list[str]:
+    return [k for k in FOOL_SETS if ts_enabled or "tcp_ts" not in FOOL_SETS[k]]
+
+
+def native_candidates(ts_enabled: bool, blobs: set[str]) -> list[tuple[list[str], str]]:
+    """[(параметры, описание)] — приёмы, которых нет в «кирпичиках» zapret 1.x."""
+    out: list[tuple[list[str], str]] = []
+    pl = "--payload=tls_client_hello"
+    have = lambda b: b in blobs or b in ("fake_default_tls", "zero4")  # noqa: E731
+    for fk in _fools(ts_enabled):
+        f = FOOL_SETS[fk]
+        for sni in SNIS:
+            for rep in (6, 11):
+                out.append(([pl, f"--lua-desync=fake:blob=zero4:{f}:repeats={rep}",
+                             f"--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni={sni}:{f}:repeats={rep}",
+                             "--lua-desync=multidisorder:pos=1,midsld"],
+                            f"фейки zero4 + ClientHello с именем {sni}, обратная нарезка, ×{rep}, {FOOL_TEXT[fk]}"))
+            if have("tls_google"):
+                out.append(([pl, f"--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni={sni}:{f}:repeats=8",
+                             "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"],
+                            f"ClientHello с именем {sni} + нарезка с перекрытием 681, ×8, {FOOL_TEXT[fk]}"))
+        for blob in ("tls_sferum", "tls_google", "fake_default_tls"):
+            if have(blob):
+                out.append(([pl, f"--lua-desync=fake:blob={blob}:{f}:repeats=6", "--lua-desync=multidisorder:pos=1,midsld"],
+                            f"фейк {blob} + обратная нарезка, ×6, {FOOL_TEXT[fk]}"))
+        for fpos in ("1", "midsld"):          # у fakedsplit одна позиция (список обрезается до первой)
+            out.append(([pl, f"--lua-desync=fakedsplit:pos={fpos}:nofake4:{f}:repeats=8"],
+                        f"нарезка с фейками (поз {fpos}), ×8, {FOOL_TEXT[fk]}"))
+        for host in HOSTS:
+            for rep in (1, 5):
+                rs = f":repeats={rep}" if rep > 1 else ""
+                out.append(([pl, f"--lua-desync=hostfakesplit:host={host}:{f}{rs}"],
+                            f"подмена имени сайта на {host}" + (f", ×{rep}" if rep > 1 else "") + f", {FOOL_TEXT[fk]}"))
+    return [(a, lbl) for a, lbl in out if valid(a)]
+
+
+def label(tokens: list[str]) -> str:
+    """Короткое описание приёма zapret2 для журнала и карточек."""
+    bits = []
+    for t in tokens:
+        if not t.startswith("--lua-desync="):
+            continue
+        fn, a = _args(t)
+        b = FUNC_TEXT.get(fn, fn)
+        if fn == "fake":
+            b += " " + ("ClientHello " + a["tls_mod"].split("sni=")[-1] if "tls_mod" in a and "sni=" in a["tls_mod"]
+                        else a.get("blob", ""))
+        if fn == "hostfakesplit" and a.get("host"):
+            b += " " + a["host"]
+        if a.get("repeats"):
+            b += f" ×{a['repeats']}"
+        bits.append(b)
+    return " + ".join(bits) or "приём zapret2"
+
+
+def neighbors(tokens: list[str], ts_enabled: bool = True, limit: int = 40) -> list[list[str]]:
+    """Соседи приёма zapret2: меняем по одной оси — повторы, искажение, имя в фейке, содержимое фейка."""
+    out, seen = [], {" ".join(tokens)}
+
+    def add(new):
+        k = " ".join(new)
+        if k not in seen and valid(new):
+            seen.add(k)
+            out.append(new)
+
+    fools = [FOOL_SETS[k] for k in _fools(ts_enabled)]
+    for i, t in enumerate(tokens):
+        if not t.startswith("--lua-desync="):
+            continue
+        fn, a = _args(t)
+        if fn not in ("fake", "fakedsplit", "fakeddisorder", "hostfakesplit"):
+            continue
+        for rep in ("4", "6", "8", "11"):
+            if a.get("repeats", "1") != rep:
+                add(tokens[:i] + [re.sub(r":repeats=\d+|$", f":repeats={rep}", t, count=1)] + tokens[i + 1:])
+        cur = next((f for f in FOOL_SETS.values() if f in t), "")
+        for f in fools:
+            if f != cur:
+                nt = t.replace(cur, f) if cur else t + ":" + f
+                add(tokens[:i] + [nt] + tokens[i + 1:])
+        if fn == "fake" and "sni=" in t:
+            for sni in SNIS:
+                if f"sni={sni}" not in t:
+                    add(tokens[:i] + [re.sub(r"(?<=[:,=])sni=[^:,]+", f"sni={sni}", t)] + tokens[i + 1:])
+        if fn == "hostfakesplit":
+            for h in HOSTS:
+                if f"host={h}" not in t:
+                    add(tokens[:i] + [re.sub(r"(?<=:)host=[^:]+", f"host={h}", t)] + tokens[i + 1:])
+    # одновременное изменение повторов во всех фейках цепочки (так их обычно и усиливают)
+    for rep in ("8", "11"):
+        new = [re.sub(r":repeats=\d+", f":repeats={rep}", t) if t.startswith("--lua-desync=fake") else t
+               for t in tokens]
+        add(new)
+    return out[:limit]

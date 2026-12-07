@@ -5,37 +5,62 @@ import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QFileDialog, QMessageBox, QPlainTextEdit, QScrollArea, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QMenu, QMessageBox, QPlainTextEdit, QScrollArea,
+                               QVBoxLayout, QWidget)
 
-from ...core import log, system, winutil
+from ...core import log, system, updater, winutil
+from ...core.zapret import version_tuple
 from ...core.paths import APP_REPO_URL, APP_VERSION, DATA_ROOT, LOG_DIR, RELEASES_PAGE, ZAPRET_DIR
 from .. import icons, theme
-from ..widgets import Dot, Switch, button, card, flow, hbox, label, vbox
+from ..widgets import Dot, Switch, button, card, hbox, icon_button, label, set_enabled, vbox
 
 LEVEL_COLOR = {"info": theme.MUTED, "ok": theme.OK, "warn": theme.WARN, "error": theme.ERR,
                "busy": theme.ACCENT}
 
 
+def _vkey(v: str) -> tuple:
+    try:
+        return tuple(version_tuple(v))
+    except Exception:  # noqa: BLE001
+        return (0,)
+
+
+def set_enabled_action(a, on: bool, reason: str = "") -> None:
+    a.setEnabled(on)
+    a.setToolTip("" if on else f"Недоступно: {reason}")
+
+
 class SettingsPage(QWidget):
-    def __init__(self, ctl):
+    def __init__(self, ctl, embedded: bool = False):
+        """embedded — часть общей страницы «Настройки»: без своей прокрутки и заголовка."""
         super().__init__()
         self.setObjectName("page")
         self.ctl = ctl
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inner = QWidget()
-        inner.setObjectName("page")
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
-        self.search_root, self.search_scroll = inner, scroll      # для поиска (Ctrl+F)
-        root = QVBoxLayout(inner)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(12)
-        root.addWidget(label("Настройки", "h1"))
+        if embedded:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(12)
+        else:
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            inner = QWidget()
+            inner.setObjectName("page")
+            scroll.setWidget(inner)
+            outer.addWidget(scroll)
+            self.search_root, self.search_scroll = inner, scroll      # для поиска (Ctrl+F)
+            root = QVBoxLayout(inner)
+            root.setContentsMargins(24, 20, 24, 20)
+            root.setSpacing(12)
+            root.addWidget(label("Настройки", "h1"))
+
+        self._versions: list[str] = []
+        self._saved: dict = {}
+        self._found = ""
+        root.addWidget(self._zapret_card())
+        root.addWidget(self._app_card())
 
         c = card()
         l = vbox(margins=(16, 12, 16, 12), spacing=12)
@@ -69,7 +94,7 @@ class SettingsPage(QWidget):
         row("Подключаться при запуске", "Сразу включать последнюю выбранную стратегию.",
             "auto_connect_on_start")
         row("Проверять обновления при запуске", "И SimpleZapretGUI, и zapret — в фоне, без браузера. "
-            "Новая версия предлагается баннером на главной.", "check_updates_on_start")
+            "Новая версия появится в главном окне.", "check_updates_on_start")
         row("Закрывать в трей", "Крестик сворачивает окно в область уведомлений.", "close_to_tray")
         row("Останавливать обход при выходе", "Если обход запущен не как служба Windows. Служба работает всегда.",
             "stop_on_exit")
@@ -85,7 +110,7 @@ class SettingsPage(QWidget):
         self.ts_dot = Dot()
         self.ts_state = label("Определяю состояние…", "faint", wrap=True)
         self.ts_switch = Switch(False)
-        self.ts_switch.setEnabled(False)
+        set_enabled(self.ts_switch, False, "определяю текущее состояние")
         self.ts_switch.toggled.connect(self._ts_toggled)
         ts_row = hbox(spacing=16)
         ts_row.addLayout(vbox(label("TCP timestamps (RFC 1323)"),
@@ -104,55 +129,138 @@ class SettingsPage(QWidget):
         ln.addLayout(auto_row)
         root.addWidget(cn)
 
-        # --- zapret
-        c2 = card()
-        l2 = vbox(margins=(16, 12, 16, 12), spacing=10)
-        c2.setLayout(l2)
-        l2.addWidget(label("Копия zapret", "h2"))
-        self.zinfo = label("", "muted", wrap=True)
-        l2.addWidget(self.zinfo)
-        self.upd = button("Проверить обновления", icon=icons.icon("refresh"))
-        self.upd.clicked.connect(self._check_updates)
-        self.reinst = button("Переустановить")
-        self.reinst.clicked.connect(self._reinstall)
-        self.zipb = button("Установить из архива…")
-        self.zipb.clicked.connect(self._zip)
-        self.folderb = button("Импорт папки…")
-        self.folderb.clicked.connect(self._folder)
-        openb = button("Открыть папку", icon=icons.icon("folder"))
-        openb.clicked.connect(lambda: winutil.open_path(str(ZAPRET_DIR)))
-        l2.addWidget(flow(self.upd, self.reinst, self.zipb, self.folderb, openb, spacing=6))
-        l2.addWidget(label("При обновлении и переустановке сохраняются ваши списки, стратегии, Game Filter, "
-                           "IPSet, фейки и режим работы. Прошлая версия остаётся в резервной копии.",
-                           "faint", wrap=True))
-        root.addWidget(c2)
-
-        # --- о программе
-        c3 = card()
-        l3 = vbox(margins=(16, 12, 16, 12), spacing=6)
-        c3.setLayout(l3)
-        l3.addWidget(label(f"SimpleZapretGUI {APP_VERSION}", "h2"))
-        l3.addWidget(label("Графическая оболочка для zapret-discord-youtube (Flowseal). Приложение не "
-                           "изменяет zapret, а управляет его отдельной копией.", "muted", wrap=True))
-        l3.addWidget(label(f"Данные: {DATA_ROOT}", "faint"))
-        app_gh = button("SimpleZapretGUI на GitHub", "link", icons.icon("external", theme.ACCENT, size=14),
-                        APP_REPO_URL)
-        app_gh.clicked.connect(lambda: winutil.open_path(APP_REPO_URL))
-        gh = button("Релизы zapret на GitHub", "link", icons.icon("external", theme.ACCENT, size=14))
-        gh.clicked.connect(lambda: winutil.open_path(RELEASES_PAGE))
-        logs = button("Папка журналов", "link", icons.icon("folder", theme.ACCENT, size=14))
-        logs.clicked.connect(lambda: winutil.open_path(str(LOG_DIR)))
-        self.app_upd = button("Проверить обновления программы", icon=icons.icon("refresh"))
-        self.app_upd.clicked.connect(self._check_app_update)
-        l3.addWidget(flow(self.app_upd))
-        l3.addWidget(flow(app_gh, gh, logs))
-        root.addWidget(c3)
-        root.addStretch(1)
+        if not embedded:
+            root.addStretch(1)
 
         ctl.status_changed.connect(self._render)
         self.autostart.blockSignals(True)
         self.autostart.setChecked(system.autostart_enabled() or bool(s.get("start_with_windows")))
         self.autostart.blockSignals(False)
+
+    # ------------------------------------------------------------ версии
+    def _zapret_card(self) -> QWidget:
+        c = card()
+        l = vbox(margins=(16, 12, 16, 12), spacing=10)
+        c.setLayout(l)
+        l.addWidget(label("Версия zapret", "h2"))
+        self.zinfo = label("", "muted", wrap=True)
+        l.addWidget(self.zinfo)
+        self.ver_combo = QComboBox()
+        self.ver_combo.setMinimumWidth(240)
+        self.ver_combo.setToolTip("1.x — ядро winws, 2.x — ядро zapret2 (winws2 и Lua). Стратегии у них разные")
+        self.ver_combo.currentIndexChanged.connect(self._ver_changed)
+        self.ver_btn = button("Проверить обновления", icon=icons.icon("refresh"))
+        self.ver_btn.clicked.connect(self._ver_action)
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        self.act_reinst = menu.addAction("Переустановить эту версию", self._reinstall)
+        menu.addAction("Установить из архива…", self._zip)
+        menu.addAction("Импорт папки…", self._folder)
+        menu.addSeparator()
+        menu.addAction("Открыть папку zapret", lambda: winutil.open_path(str(ZAPRET_DIR)))
+        self.more_b = icon_button("more", "Другие действия", menu)
+        l.addLayout(hbox(self.ver_combo, self.ver_btn, self.more_b, None, spacing=8))
+        l.addWidget(label("Ваши списки, стратегии, Game Filter, IPSet, фейки и режим работы переносятся "
+                          "в любую версию", "faint", wrap=True))
+        self.ctl.update_available.connect(self._update_found)
+        self.ctl.installed_changed.connect(lambda _on: self._load_versions())
+        self._fill_versions()
+        self._load_versions()
+        self._render()
+        return c
+
+    def _app_card(self) -> QWidget:
+        c = card()
+        l = vbox(margins=(16, 12, 16, 12), spacing=10)
+        c.setLayout(l)
+        l.addWidget(label("Версия SimpleZapretGUI", "h2"))
+        l.addWidget(label(f"Установлена {APP_VERSION} · данные в {DATA_ROOT}", "muted", wrap=True))
+        self.app_upd = button("Проверить обновления", icon=icons.icon("refresh"))
+        self.app_upd.clicked.connect(self._check_app_update)
+        app_gh = button("SimpleZapretGUI на GitHub", "link", icons.icon("external", theme.ACCENT, size=14),
+                        APP_REPO_URL)
+        app_gh.clicked.connect(lambda: winutil.open_path(APP_REPO_URL))
+        gh = button("Релизы zapret", "link", icons.icon("external", theme.ACCENT, size=14))
+        gh.clicked.connect(lambda: winutil.open_path(RELEASES_PAGE))
+        logs = button("Папка журналов", "link", icons.icon("folder", theme.ACCENT, size=14))
+        logs.clicked.connect(lambda: winutil.open_path(str(LOG_DIR)))
+        l.addLayout(hbox(self.app_upd, None, app_gh, gh, logs, spacing=4))
+        return c
+
+    def _load_versions(self):
+        def done(offered, saved):
+            self._versions, self._saved = list(offered), dict(saved)
+            self._fill_versions()
+        self.ctl.zapret_versions(done)
+
+    def _fill_versions(self, select: str = ""):
+        """Список версий: предлагаемые (последняя 2.x и 1.x), сохранённые копии и установленная."""
+        cur = self.ctl.zap.version() if self.ctl.zap.installed() else ""
+        keep = select or (self.ver_combo.currentData() if self.ver_combo.count() else "") or cur
+        names = list(dict.fromkeys([*(self._versions or updater.KNOWN_VERSIONS), *self._saved,
+                                    *([cur] if cur else []), *([select] if select else [])]))
+        names.sort(key=_vkey, reverse=True)
+        self.ver_combo.blockSignals(True)
+        self.ver_combo.clear()
+        for v in names:
+            note = ("установлена" if v == cur else "новая" if v == self._found
+                    else "сохранена, без загрузки" if v in self._saved else "")
+            self.ver_combo.addItem(f"{v}  ·  {note}" if note else v, v)
+        i = self.ver_combo.findData(keep)
+        if i < 0:
+            i = self.ver_combo.findData(cur)
+        self.ver_combo.setCurrentIndex(max(i, 0))
+        self.ver_combo.blockSignals(False)
+        self._ver_changed()
+
+    def _ver_changed(self, *_):
+        installed = self.ctl.zap.installed()
+        set_enabled_action(self.act_reinst, installed, "zapret ещё не установлен")
+        if self.ver_btn.loading():
+            return
+        v = self.ver_combo.currentData() or ""
+        cur = self.ctl.zap.version() if installed else ""
+        if v and v != cur:
+            self.ver_btn.setText("Установить")
+            self.ver_btn.setObjectName("primary")
+            self.ver_btn.set_base_icon(icons.icon("download", "#06111D"))
+        else:
+            self.ver_btn.setText("Проверить обновления")
+            self.ver_btn.setObjectName("")
+            self.ver_btn.set_base_icon(icons.icon("refresh"))
+        self.ver_btn.style().unpolish(self.ver_btn)
+        self.ver_btn.style().polish(self.ver_btn)
+
+    def _update_found(self, remote: str, local: str):
+        if remote:
+            self._found = remote
+            self._fill_versions(select=remote)
+
+    def _ver_action(self):
+        v = self.ver_combo.currentData() or ""
+        cur = self.ctl.zap.version() if self.ctl.zap.installed() else ""
+        if not v or v == cur:
+            self._check_updates()
+            return
+        keep = True
+        if cur:
+            box = QMessageBox(self)
+            box.setWindowTitle(f"Установка zapret {v}")
+            text = f"Сейчас установлена версия {cur}. Что с ней сделать?"
+            if _vkey(v)[:1] != _vkey(cur)[:1]:
+                text += ("\n\nУ 1.x и 2.x разные стратегии: встроенные заменятся стратегиями новой версии, "
+                         "свои стратегии от другой версии останутся, но будут помечены как несовместимые.")
+            box.setText(text)
+            box.setInformativeText("Оставленную версию можно вернуть из этого списка без загрузки.")
+            keep_b = box.addButton("Оставить", QMessageBox.AcceptRole)
+            del_b = box.addButton("Удалить", QMessageBox.DestructiveRole)
+            box.addButton("Отмена", QMessageBox.RejectRole)
+            box.setDefaultButton(keep_b)
+            box.exec()
+            if box.clickedButton() not in (keep_b, del_b):
+                return
+            keep = box.clickedButton() is keep_b
+        self.ctl.install_update(v, finished=self._busy("Установка…"), keep_old=keep)
 
     # ------------------------------------------------------------ TCP timestamps
     def _ts_status_row(self):
@@ -171,7 +279,7 @@ class SettingsPage(QWidget):
         if getattr(self, "_ts_busy", False):
             return
         self._ts_busy = True
-        self.ts_switch.setEnabled(False)
+        set_enabled(self.ts_switch, False, "определяю текущее состояние")
         self.ts_dot.set_busy(True)
         self.ts_state.setText("Определяю состояние…")
         self.ctl.tcp_ts_state(self._ts_show)
@@ -181,7 +289,7 @@ class SettingsPage(QWidget):
         self.ts_switch.blockSignals(True)
         self.ts_switch.setChecked(bool(state))
         self.ts_switch.blockSignals(False)
-        self.ts_switch.setEnabled(True)
+        set_enabled(self.ts_switch, True)
         if state is True:
             self.ts_dot.set_color(theme.OK)
             self.ts_state.setText("Сейчас: включены")
@@ -194,16 +302,21 @@ class SettingsPage(QWidget):
 
     def _ts_toggled(self, on: bool):
         self._ts_busy = True
-        self.ts_switch.setEnabled(False)
+        set_enabled(self.ts_switch, False, "применяю изменение")
         self.ts_dot.set_busy(True)
         self.ts_state.setText("Включаю…" if on else "Выключаю…")
         self.ctl.set_tcp_ts(on, self._ts_show)
 
-    def _render(self, st):
-        if st.installed:
-            self.zinfo.setText(f"Версия {st.version} · {ZAPRET_DIR}")
+    def _render(self, st=None):
+        z = self.ctl.zap
+        ver = z.version() if z.installed() else ""
+        if ver:
+            line = "ядро zapret2" if z.engine == 2 else "ядро winws"
+            self.zinfo.setText(f"Установлена {ver} ({line}) · {ZAPRET_DIR}")
         else:
-            self.zinfo.setText("zapret не установлен")
+            self.zinfo.setText("zapret не установлен — выберите версию и нажмите «Установить»")
+        if ver and self.ver_combo.findData(ver) < 0:
+            self._fill_versions()
 
     def _autostart(self, on: bool):
         ok = system.set_autostart(on)
@@ -217,26 +330,41 @@ class SettingsPage(QWidget):
         self.ctl.check_app_update(silent=False, finished=lambda: self.app_upd.set_loading(False))
 
     def _check_updates(self):
-        self.upd.set_loading(True, "Проверка…")
-        self.ctl.check_updates(silent=False, finished=lambda: self.upd.set_loading(False))
+        self.ver_btn.set_loading(True, "Проверка…")
+
+        def finished():
+            self.ver_btn.set_loading(False)
+            self._ver_changed()
+        self.ctl.check_updates(silent=False, finished=finished)
+
+    def _busy(self, text: str):
+        """Заблокировать выбор версии на время установки; возвращает функцию «готово»."""
+        self.ver_btn.set_loading(True, text)
+        set_enabled(self.ver_combo, False, "идёт установка")
+        set_enabled(self.more_b, False, "идёт установка")
+
+        def finished():
+            self.ver_btn.set_loading(False)
+            set_enabled(self.ver_combo, True)
+            set_enabled(self.more_b, True)
+            self._load_versions()
+        return finished
 
     def _reinstall(self):
-        if QMessageBox.question(self, "Переустановка", "Скачать и переустановить текущую версию zapret? "
+        cur = self.ctl.zap.version() or ""
+        if QMessageBox.question(self, "Переустановка", f"Скачать и переустановить zapret {cur}? "
                                 "Настройки будут сохранены.") == QMessageBox.Yes:
-            self.reinst.set_loading(True, "Установка…")
-            self.ctl.install_update(self.ctl.zap.version() or "", finished=lambda: self.reinst.set_loading(False))
+            self.ctl.install_update(cur, finished=self._busy("Установка…"))
 
     def _zip(self):
         p, _ = QFileDialog.getOpenFileName(self, "Архив zapret-discord-youtube", "", "ZIP (*.zip)")
         if p:
-            self.zipb.set_loading(True, "Установка…")
-            self.ctl.install_from_zip(p, lambda: self.zipb.set_loading(False))
+            self.ctl.install_from_zip(p, self._busy("Установка…"))
 
     def _folder(self):
         p = QFileDialog.getExistingDirectory(self, "Папка с zapret-discord-youtube")
         if p:
-            self.folderb.set_loading(True, "Импорт…")
-            self.ctl.install_from_folder(p, lambda: self.folderb.set_loading(False))
+            self.ctl.install_from_folder(p, self._busy("Импорт…"))
 
 
 class LogPage(QWidget):

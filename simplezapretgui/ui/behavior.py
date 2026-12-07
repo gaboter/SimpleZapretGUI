@@ -5,7 +5,7 @@ import ctypes
 
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QComboBox,
-                               QPlainTextEdit, QScrollBar, QStyle, QTextEdit, QWidget)
+                               QPlainTextEdit, QScrollBar, QTextEdit, QWidget)
 
 from ..core.paths import IS_WINDOWS
 
@@ -15,16 +15,24 @@ POPUP_ROWS = 9         # выпадающий список показывает 
 
 
 def fit_combo_popup(combo: QComboBox) -> None:
-    """Ширина выпадающего списка — по самому длинному пункту (но не уже самого селекта)."""
+    """Выпадающий список ровно по ширине селекта; длинные пункты обрезаются многоточием."""
     view = combo.view()
-    fm = view.fontMetrics()
-    widest = 0
-    for i in range(combo.count()):
-        widest = max(widest, fm.horizontalAdvance(combo.itemText(i)))
-    extra = int(combo.property("popupExtra") or 0)          # иконки/бейджи в своих делегатах
-    scroll = combo.style().pixelMetric(QStyle.PM_ScrollBarExtent) if combo.count() > POPUP_ROWS else 0
-    w = widest + extra + 40 + scroll                          # отступы пункта и рамки списка
-    view.setMinimumWidth(max(w, combo.width()))
+    view.setTextElideMode(Qt.ElideRight)
+    view.setFixedWidth(combo.width())
+
+
+def round_combo_popup(combo: QComboBox) -> None:
+    """Окно списка — прозрачное и без системной тени: видны только скруглённые углы самого списка,
+    без квадратного фона под ними."""
+    view = combo.view()
+    box = view.parentWidget()                      # QComboBoxPrivateContainer — отдельное окно
+    if box is None or box.property("_szg_round"):
+        return
+    box.setProperty("_szg_round", True)
+    box.setObjectName("comboPopup")
+    box.setWindowFlags(box.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    box.setAttribute(Qt.WA_TranslucentBackground)
+    view.viewport().setAutoFillBackground(False)
 
 
 def setup_combo(combo: QComboBox) -> None:
@@ -32,11 +40,8 @@ def setup_combo(combo: QComboBox) -> None:
         return
     combo.setProperty("_szg_combo", True)
     combo.setMaxVisibleItems(POPUP_ROWS)
-    m = combo.model()
-    fit = lambda *_a: fit_combo_popup(combo)  # noqa: E731
-    for sig in (m.rowsInserted, m.rowsRemoved, m.modelReset, m.dataChanged):
-        sig.connect(fit)
-    fit()
+    round_combo_popup(combo)
+    fit_combo_popup(combo)
 
 
 def _colorref(hex_color: str) -> int:
@@ -81,6 +86,7 @@ class AppBehavior(QObject):
             setup_combo(obj)
         elif t == QEvent.Resize and isinstance(obj, QComboBox) and obj.property("_szg_combo"):
             fit_combo_popup(obj)
+            round_combo_popup(obj)                 # view могли заменить (setView) — окно списка новое
         if t == QEvent.Polish and isinstance(obj, QAbstractItemView):
             obj.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
             obj.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)

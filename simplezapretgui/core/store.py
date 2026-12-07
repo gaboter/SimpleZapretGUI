@@ -68,11 +68,16 @@ class Results:
         self._lock = threading.Lock()
         self.data: dict[str, dict] = _read(path, {})
 
-    def put(self, name: str, score: float, ok: int, total: int, version: str, details: list) -> None:
+    def put(self, name: str, score: float, ok: int, total: int, version: str, details: list,
+            context: dict | None = None) -> None:
+        """context — настройки, при которых шёл тест (IPSet, YouTube WS): от них зависит, какая секция
+        стратегии какой адрес обслуживала; подбор по автотесту учитывает только совпадающие."""
         with self._lock:
             self.data[name] = {"score": round(score, 3), "ok": ok, "total": total,
                                "time": time.time(), "zapret_version": version,
                                "details": details}
+            if context:
+                self.data[name]["context"] = context
             _write(self.path, self.data)
 
     def get(self, name: str) -> dict | None:

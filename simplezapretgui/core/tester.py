@@ -98,8 +98,17 @@ def _ctx(version: Optional[ssl.TLSVersion]) -> ssl.SSLContext:
     return ctx
 
 
+# Коды, которые от стратегии не зависят и в оценку не идут: сервер не поддерживает версию TLS, адрес
+# не определился, тест остановили, сертификат сайта выдан не на это имя (служебный домен без сайта или
+# подмена DNS — стратегией обхода такое не исправить ни при каких настройках).
+NEUTRAL_CODES = ("UNSUP", "DNS", "CANCEL", "CERT")
+RETRY_CODES = ("TIMEOUT", "RESET", "ERROR", "CUT", "SSL")
+
+
 def _classify(e: BaseException) -> str:
     msg = str(e).lower()
+    if isinstance(e, ssl.SSLCertVerificationError) and "hostname mismatch" in msg:
+        return "CERT"
     if isinstance(e, ssl.SSLError):
         if "unsupported protocol" in msg or "protocol version" in msg or "no protocols available" in msg:
             return "UNSUP"
@@ -206,7 +215,7 @@ def score_details(details: list[dict]) -> tuple[int, int]:
     ok = total = 0
     for d in details:
         for v in d.get("tests", {}).values():
-            if v in ("UNSUP", "DNS"):
+            if v in NEUTRAL_CODES:
                 continue
             total += 1
             ok += v == "OK"
@@ -216,7 +225,7 @@ def score_details(details: list[dict]) -> tuple[int, int]:
 def _one_check(t: Target, label: str, ver, body: int, timeout: float, cancel: threading.Event,
                ip: Optional[str] = None) -> str:
     if cancel.is_set():
-        return "ERROR"
+        return "CANCEL"                  # не проверялось — тест остановили; это не провал стратегии
     path = "/" + re.sub(r"^https?://[^/]+/?", "", t.url)
     return check_https(t.host, path, ver, timeout, body, ip=ip)
 
@@ -281,6 +290,27 @@ def run_targets(targets: list[Target], timeout: float, parallel: int,
                 out[i]["ping"] = r
             else:
                 out[i]["tests"][label] = r
+        # одна повторная попытка для упавших проверок: из сотен одновременных соединений часть
+        # срывается случайно, а оценка должна отражать стратегию, а не случай
+        retry = [(i, label, ver, body) for i, t in enumerate(targets) if not t.ping_only
+                 for label, ver, body in TESTS if out[i]["tests"].get(label) in RETRY_CODES]
+        if retry and not cancel.is_set():
+            again = [(i, label, ex.submit(_one_check, targets[i], label, ver, body, timeout, cancel,
+                                          (pins or {}).get(targets[i].host))) for i, label, ver, body in retry]
+            for i, label, f in again:
+                try:
+                    r = f.result()
+                except Exception:  # noqa: BLE001
+                    continue
+                if r == "OK":
+                    out[i]["tests"][label] = r
+    # сайт отвечает по одной версии TLS и отдаёт страницу, а другую версию обрывает с ошибкой — это особенность
+    # сервера (DPI блокирует соединение целиком, а не одну версию протокола), как «н/д»
+    for o in out:
+        t = o["tests"]
+        for a, b in (("TLS1.2", "TLS1.3"), ("TLS1.3", "TLS1.2")):
+            if t.get(a) == "ERROR" and t.get(b) == "OK" and t.get("HTTP") == "OK":
+                t[a] = "UNSUP"
     return out
 
 

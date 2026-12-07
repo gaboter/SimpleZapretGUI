@@ -11,15 +11,12 @@ from PySide6.QtWidgets import (QButtonGroup, QHBoxLayout, QLabel, QMainWindow, Q
 from ..core.paths import APP_NAME, APP_VERSION
 from . import icons, theme
 from .controller import Controller
-from .search import FindBar
 from .widgets import ScrollPage
-from .pages.builder import BuilderPage
 from .pages.detector import DetectorPage
 from .pages.lists import ListsPage
-from .pages.service import ServicePage
-from .pages.settings import LogPage, SettingsPage
-from .pages.strategies import StrategiesPage
-from .pages.tests import TestsPage
+from .pages.settings import LogPage
+from .pages.settings_hub import SettingsHub
+from .pages.strategies_hub import StrategiesHub
 
 
 LEVEL_COLOR = {"info": theme.MUTED, "ok": theme.OK, "warn": theme.WARN, "error": theme.ERR,
@@ -143,11 +140,12 @@ class StatusBar(QWidget):
 
 
 class SettingsWindow(QMainWindow):
-    # (ключ, значок, подпись); None — разделитель: ниже идут поиск, настройки и журнал
-    PAGES = [("service", "tools", "Сервис"), ("strategies", "sliders", "Стратегии"),
-             ("builder", "wand", "Подбор стратегии"), ("detector", "shield", "Детектор блокировок"),
-             ("lists", "globe", "Списки ресурсов"), ("tests", "gauge", "Автотест"),
-             None, ("settings", "cog", "Настройки"), ("log", "log", "Журнал")]
+    # (ключ, значок, подпись); None — разделитель: ниже — журнал
+    PAGES = [("settings", "cog", "Настройки"), ("strategies", "sliders", "Стратегии"),
+             ("lists", "globe", "Списки ресурсов"), ("detector", "shield", "Детектор блокировок"),
+             None, ("log", "log", "Журнал")]
+    # старые адреса разделов — для совместимости вызовов
+    ALIASES = {"service": "settings", "tests": "strategies", "builder": "strategies"}
 
     def __init__(self, ctl: Controller, main):
         super().__init__()
@@ -155,8 +153,8 @@ class SettingsWindow(QMainWindow):
         self.main = main
         self.setWindowTitle(f"{APP_NAME} — настройки")
         self.setWindowIcon(main.windowIcon())
-        self.resize(1080, 720)
-        self.setMinimumSize(720, 560)
+        self.resize(1120, 740)
+        self.setMinimumSize(760, 560)
 
         root = QWidget()
         root.setObjectName("root")
@@ -173,9 +171,9 @@ class SettingsWindow(QMainWindow):
         side = QWidget()
         side.setObjectName("sidebar")
         side.setAttribute(Qt.WA_StyledBackground, True)
-        side.setFixedWidth(210)
+        side.setFixedWidth(232)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(10, 14, 10, 14)
+        sl.setContentsMargins(12, 16, 12, 16)
         sl.setSpacing(4)
         self.stack = QStackedWidget()
         self.nav = QButtonGroup(self)
@@ -183,43 +181,27 @@ class SettingsWindow(QMainWindow):
         self.pages = {}
         self.holders = {}
 
-        tests = TestsPage(ctl)
-        service = ServicePage(ctl)
-        run_test = lambda names: (self.go_to("tests"), tests.run(names))  # noqa: E731
-        strategies = StrategiesPage(ctl, self.go_to, run_test)
-
-        def open_strategy(name):
-            self.go_to("strategies")
-            strategies._select_name(name)
-
         pages = {
-            "strategies": strategies,
-            "builder": BuilderPage(ctl, open_strategy, run_test),
-            "detector": DetectorPage(ctl),
+            "settings": SettingsHub(ctl, self.go_to),
+            "strategies": StrategiesHub(ctl, self.go_to),
             "lists": ListsPage(ctl),
-            "tests": tests,
-            "service": service,
-            "settings": SettingsPage(ctl),
+            "detector": DetectorPage(ctl),
             "log": LogPage(ctl),
         }
 
-        def nav_button(ic: str, text: str, checkable: bool = True) -> QPushButton:
+        def nav_button(ic: str, text: str) -> QPushButton:
             b = QPushButton(text)
             b.setObjectName("navItem")
-            b.setCheckable(checkable)
-            b.setIcon(icons.icon(ic, theme.MUTED, theme.ACCENT, 20))
-            b.setIconSize(QSize(20, 20))
+            b.setCheckable(True)
+            b.setIcon(icons.icon(ic, theme.MUTED, theme.TEXT, 18))
+            b.setIconSize(QSize(18, 18))
             b.setCursor(Qt.PointingHandCursor)
             return b
 
-        scrolled = ("strategies", "builder", "detector", "lists", "tests")
+        scrolled = ("lists", "detector")
         for item in self.PAGES:
             if item is None:
                 sl.addStretch(1)
-                sb = nav_button("search", "Поиск", checkable=False)
-                sb.setToolTip("Поиск по настройкам и сервису (Ctrl+F)")
-                sb.clicked.connect(lambda: self.find.open_bar())
-                sl.addWidget(sb)
                 continue
             key, ic, text = item
             b = nav_button(ic, text)
@@ -231,23 +213,16 @@ class SettingsWindow(QMainWindow):
             holder = ScrollPage(pages[key]) if key in scrolled else pages[key]
             self.holders[key] = holder
             self.stack.addWidget(holder)
-        # --- поиск (Ctrl+F) над страницами
-        self.find = FindBar([("settings", pages["settings"]), ("service", pages["service"])],
-                            self.go_to, self.current_key)
-        content = QWidget()
-        cv = QVBoxLayout(content)
-        cv.setContentsMargins(0, 0, 0, 0)
-        cv.setSpacing(0)
-        cv.addWidget(self.find)
-        cv.addWidget(self.stack, 1)
         h.addWidget(side)
-        h.addWidget(content, 1)
-        QShortcut(QKeySequence.Find, self, activated=self.find.open_bar)
-        QShortcut(QKeySequence("F3"), self, activated=self.find.next)
-        QShortcut(QKeySequence("Shift+F3"), self, activated=self.find.prev)
+        h.addWidget(self.stack, 1)
+        QShortcut(QKeySequence.Find, self, activated=self._find)
         self.status = StatusBar(ctl)
         v.addWidget(self.status)
-        self.go_to("service")
+        self.go_to("settings")
+
+    def _find(self):
+        self.go_to("settings")
+        self.pages["settings"].focus_search()
 
     def current_key(self) -> str:
         w = self.stack.currentWidget()
@@ -257,10 +232,13 @@ class SettingsWindow(QMainWindow):
         if key == "home":                     # «главная» — это компактное окно
             self.main.show_normal()
             return
-        w = self.holders.get(key)
+        real = self.ALIASES.get(key, key)
+        w = self.holders.get(real)
         if w:
             self.stack.setCurrentWidget(w)
-            self.nav_buttons[key].setChecked(True)
+            self.nav_buttons[real].setChecked(True)
+            if key == "builder":
+                self.pages["strategies"].show_builder()
 
     def show_normal(self):
         self.show()

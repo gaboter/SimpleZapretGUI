@@ -6,7 +6,7 @@ a = Analysis(
     ["main.py"],
     pathex=["."],
     binaries=[],
-    datas=[],
+    datas=[("simplezapretgui/assets/switch", "simplezapretgui/assets/switch")],
     hiddenimports=["PySide6.QtSvg", "PySide6.QtNetwork"],
     excludes=[
         "tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",

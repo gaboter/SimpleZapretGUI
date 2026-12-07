@@ -24,6 +24,11 @@
 В конце из победителей собирается полная стратегия в формате zapret-discord-youtube и честно
 сравнивается с лучшей по автотесту стратегией на тех же целях.
 
+Если автотест уже запускался, подбор сначала опирается на его результаты (knowledge.py): основой берётся
+стратегия, открывшая больше всего адресов, недостающие адреса закрываются приёмами из тех стратегий, где
+они у пользователя открылись (отдельными секциями только для этих адресов), а перебор с нуля идёт лишь
+для адресов, которые не открыла ни одна стратегия.
+
 zapret 2.x (winws2.exe) понимает только Lua-приёмы (--lua-desync=...). Перебор по-прежнему ведётся
 в «кирпичиках» zapret 1.x, а перед запуском winws2 и при сборке итоговой стратегии каждая секция
 переводится в синтаксис zapret2 (см. engine2.py).
@@ -31,14 +36,16 @@ zapret 2.x (winws2.exe) понимает только Lua-приёмы (--lua-de
 from __future__ import annotations
 
 import random
+import re
 import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Optional
 
-from . import engine2, log, winutil
+from . import engine2, knowledge, log, winutil
 from .lists import ListManager
 from .strategy import ResolveContext, resolve, split_sections, tokenize
 from .tester import check_https as _check_https_raw, resolve_all_ipv4
@@ -127,6 +134,7 @@ class Probe:
     total: int = 0
     time: float = 0.0
     fails: list = field(default_factory=list)
+    start_failed: bool = False       # стратегия не запустилась — результат проверки ничего не значит
 
     @property
     def perfect(self) -> bool:
@@ -174,8 +182,10 @@ def check_site(domain: str, timeout: float = 3.0) -> str:
     return check_https(domain, "/", ssl.TLSVersion.TLSv1_3, timeout, 0)
 
 
-def probe_group(g: Group, timeout: float, cancel: threading.Event) -> Probe:
-    """TLS 1.2 + TLS 1.3 для каждой цели, для «больших» — ещё загрузка ~64 КБ (обрыв 16 КБ)."""
+def probe_group(g: Group, timeout: float, cancel: threading.Event, retry: bool = False) -> Probe:
+    """TLS 1.2 + TLS 1.3 для каждой цели, для «больших» — ещё загрузка ~64 КБ (обрыв 16 КБ).
+    retry — упавшую проверку повторить один раз (для проверки стратегии целиком, где важен итог, а не
+    устойчивость отдельного варианта)."""
     jobs = []
     for host in g.targets:
         jobs.append((host, "TLS1.2", ssl.TLSVersion.TLSv1_2, 0))
@@ -193,7 +203,14 @@ def probe_group(g: Group, timeout: float, cancel: threading.Event) -> Probe:
                 r = f.result()
             except Exception:  # noqa: BLE001
                 r = "ERROR"
-            if r == "UNSUP":
+            if retry and r not in ("OK", "UNSUP", "CERT", "DNS") and not cancel.is_set():
+                v = next((v for hh, lab2, v, _b in jobs if hh == h and lab2 == lab), None)
+                body = 64 * 1024 if lab == "HTTP" else 0
+                try:
+                    r = check_https(h, "/", v, timeout, body)
+                except Exception:  # noqa: BLE001
+                    pass
+            if r in ("UNSUP", "CERT"):
                 continue
             pr.total += 1
             if r == "OK":
@@ -310,7 +327,8 @@ def make_candidate(desync, fake="", rep=1, pos="1", ovl="0", fool="none", ttl="0
     return Candidate(args, axis_label(desync, fake, rep, pos, ovl, fool, ttl), cost, "перебор")
 
 
-def axis_pools(ts_enabled: bool, bin_dir) -> list[tuple[str, list[Candidate]]]:
+def axis_pools(ts_enabled: bool, bin_dir, engine: int = 1,
+               blobs: Optional[set] = None) -> list[tuple[str, list[Candidate]]]:
     """«Лесенка»: сначала каждую ось по отдельности (быстрый отсев), сильные сочетаем потом.
 
     Возвращает именованные этапы по возрастанию стоимости. Runner комбинирует находки сам.
@@ -334,6 +352,11 @@ def axis_pools(ts_enabled: bool, bin_dir) -> list[tuple[str, list[Candidate]]]:
         for pos in ("1", "midsld", "2"):
             base.append(make_candidate(desync, pos=pos, bin_dir=bin_dir))
     stages.append(("метод рассинхронизации", uniq(base)))
+    if engine == 2:
+        # приёмы, которые есть только в zapret2: цепочки фейков, tls_mod, hostfakesplit, новые искажения
+        native = [Candidate(a, lbl, len(a) + 2, "zapret2")
+                  for a, lbl in engine2.native_candidates(ts_enabled, blobs or set())]
+        stages.append(("приёмы zapret2", uniq(native)))
     # 2. фейк + содержимое: для fake/fakedsplit прогоняем все .bin с умеренными повторами
     fk = []
     for desync in ("fake", "fakedsplit", "fake,multisplit"):
@@ -442,12 +465,22 @@ def _axes_of(c: Candidate) -> dict:
     return ax
 
 
+_TS = {"on": True}       # включены ли TCP timestamps в Windows (без них искажение tcp_ts не работает)
+
+
+def _native_neighbors(c: Candidate, limit: int) -> list[Candidate]:
+    return [Candidate(n, engine2.label(n), len(n), "доводка")
+            for n in engine2.neighbors(c.args, ts_enabled=_TS["on"], limit=limit)]
+
+
 def near_miss_candidates(c: Candidate, bin_dir, limit: int = 40) -> list[Candidate]:
     """Соседи «почти рабочего» варианта: меняем по одной-две оси, от ближайших к дальним.
 
     Так подбор доходит, например, от «фейк + нарезка, google ×6, ts» до «… seqovl 681, ×8» —
     именно таких небольших доводок обычно и не хватает до 100%.
     """
+    if engine2.is_native(c.args):
+        return _native_neighbors(c, limit)
     ax = _axes_of(c)
     desyncs = [ax["desync"]] + [d for d in ("fake,multisplit", "fake,multidisorder", "fakedsplit")
                                 if d != ax["desync"] and _has(ax["desync"], "fake")]
@@ -477,6 +510,8 @@ def near_miss_candidates(c: Candidate, bin_dir, limit: int = 40) -> list[Candida
 def strengthen_candidates(c: Candidate, bin_dir) -> list[Candidate]:
     """«Усилить» приём, который проходит на грани: больше повторов фейка и перекрытие с шаблоном.
     Так обычно и доводят нестабильный обход видеопотока до надёжного (например, ×6 → ×8 + seqovl 681)."""
+    if engine2.is_native(c.args):
+        return _native_neighbors(c, 12)
     ax = _axes_of(c)
     out, seen = [], {c.key()}
     desyncs = [ax["desync"]]
@@ -502,6 +537,8 @@ def refine_candidates(winner: Candidate, bin_dir) -> list[Candidate]:
 
     Разбираем аргументы победителя и варьируем повторы, seqovl, fooling и содержимое вокруг них.
     """
+    if engine2.is_native(winner.args):
+        return _native_neighbors(winner, 24)
     desync = next((t.split("=", 1)[1] for t in winner.args if t.startswith("--dpi-desync=")), "fake")
     cur_fake = ""
     for t in winner.args:
@@ -582,7 +619,8 @@ POOL_KINDS = {"youtube": ("google", "general"), "discord": ("general", "media"),
 
 
 def build_pool(key: str, named_templates: list[tuple[str, str]], ts_enabled: bool,
-               thorough: bool, bin_dir=None) -> list[tuple[str, list[Candidate]]]:
+               thorough: bool, bin_dir=None, engine: int = 1,
+               blobs: Optional[set] = None) -> list[tuple[str, list[Candidate]]]:
     """Этапы перебора для группы: сначала самые вероятные приёмы, затем систематические оси.
 
     Возвращает список (название этапа, варианты). Runner идёт по этапам и внутри каждого проверяет
@@ -613,7 +651,7 @@ def build_pool(key: str, named_templates: list[tuple[str, str]], ts_enabled: boo
                 hint.append(Candidate(args, f"из «{name}»: {_desync_label(desync)}", len(args), "подсказка"))
     if hint:
         stages.append(("готовые приёмы (подсказка)", uniq(hint)))
-    for name, cands in axis_pools(ts_enabled, bin_dir):
+    for name, cands in axis_pools(ts_enabled, bin_dir, engine, blobs):
         st = uniq(cands)
         if st:
             stages.append((name, st))
@@ -696,6 +734,7 @@ def compose_v2(winners: dict[str, Optional[Candidate]], inherit: dict[str, str],
     parts = [
         '--wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% '
         '--wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% '
+        + " ".join(engine2.GLOBAL_BLOBS) + ' '
         '--lua-init=@"%LUA%blobs.lua" --lua-init=@"%LUA%zapret-lib.lua" --lua-init=@"%LUA%zapret-antidpi.lua" '
         f'--template=i --ipset-exclude={LG}ipset-exclude.txt" --ipset-exclude={LG}ipset-exclude-user.txt"',
         f'--template=h --hostlist-exclude={LG}list-exclude.txt" --hostlist-exclude={LG}list-exclude-user.txt" '
@@ -748,6 +787,7 @@ class Builder:
     def __init__(self, zap, groups: list[str], thorough: bool = False, timeout: float = 5.0,
                  proven_templates: Optional[list[str]] = None, custom_sites: Optional[list[str]] = None,
                  best_existing: Optional[tuple[str, str]] = None, inherit_template: str = "",
+                 autotest: Optional[dict] = None, version: str = "",
                  on_progress: Callable[[str, int, int], None] = lambda s, i, n: None,
                  on_group: Callable[[GroupResult], None] = lambda r: None,
                  on_log: Callable[[str], None] = lambda s: None):
@@ -759,6 +799,37 @@ class Builder:
         self.custom_sites = custom_sites or []
         self.best_existing = best_existing        # (имя, шаблон) лучшей по автотесту — для сравнения
         self.inherit_template = inherit_template  # хорошая стратегия, из которой брать неподобранное
+        self.autotest = autotest or {}            # результаты автотеста {стратегия: {details, ...}}
+        self.version = version
+        self.plan: Optional[knowledge.Plan] = None     # подбор по автотесту: основа + заплатки
+        self.overrides: list = []                 # (адреса, порты, приём, --blob) из готовых стратегий
+        self.gap_overrides: list = []             # то же — для найденного перебором
+        self.nothing_to_do = False                # основа и так открывает всё — новая стратегия не нужна
+        self.bad_keys: set = set()                # варианты, на которых winws2 падал
+        self.exact_hosts: set = set()             # при проверке — точная запись ^адрес (есть его поддомены)
+        self.unsolved: list[str] = []             # по автотесту: адреса, которые открыть не удалось
+        self.skipped_hosts: dict[str, str] = {}   # адрес -> почему не проверялся
+        self.cancelled = False
+        self._pre_plan: Optional[knowledge.Plan] = None
+        self.base_globals: list[str] = []         # общие параметры стратегии-основы — при отборе вариантов
+        self.no_gain = False                      # находки в составе стратегии не дали выигрыша
+        self.engine = getattr(zap, "engine", 1)
+        self.lua_blobs: dict[str, str] = {}
+        self.blob_defs: list[str] = []
+        if self.engine == 2:
+            self.lua_blobs = engine2.blob_names(zap.lua_dir)
+            seen = set()
+            tpls = []
+            try:
+                tpls = [st.template for st in zap.strategies() if not st.error]
+            except Exception:
+                pass
+            for b in list(engine2.GLOBAL_BLOBS) + [t for tpl in tpls for t in tokenize(tpl) if t.startswith("--blob=")]:
+                b = b.replace('"', "")
+                n = knowledge.blob_def_name(b)
+                if n not in seen:
+                    seen.add(n)
+                    self.blob_defs.append(b)
         self.screen_timeout = min(2.0, self.timeout)   # для отсева: TLS с фейками устанавливается < 1 с
         self.good_features: set = set()      # параметры, которые winws точно понимает
         self.bad_features: set = set()       # параметры, которые этот winws не поддерживает
@@ -788,10 +859,10 @@ class Builder:
     def _start(self, sections: list[list[str]]) -> bool:
         """winws с несколькими секциями. False — winws не принял параметры."""
         ctx = self.zap.context()
-        if getattr(self.zap, "engine", 1) == 2:
-            blobs = engine2.blob_names(self.zap.lua_dir)
-            args = ["--wf-tcp-out=80,443"] + engine2.lua_init_args(self.zap.lua_dir)
-            sections = [engine2.translate_section(sec, blobs) for sec in sections]
+        if self.engine == 2:
+            args = (["--wf-tcp-out=80,443"] + [resolve(b, ctx).replace('"', "") for b in self.blob_defs]
+                    + engine2.lua_init_args(self.zap.lua_dir) + self.base_globals)
+            sections = [engine2.translate_section(sec, self.lua_blobs) for sec in sections]
         else:
             args = ["--wf-tcp=80,443"]
         for i, sec in enumerate(sections):
@@ -895,6 +966,9 @@ class Builder:
             res = list(ex.map(one, jobs))
         for k, h, tls, data in res:
             g, r = st[k]
+            if not hasattr(g, "base_codes"):
+                g.base_codes = {}
+            g.base_codes[h] = (tls, data)
             if tls in BLOCKED_CODES:
                 g.probes_ready.append((h, "tls"))
             elif tls in ("OK", "UNSUP") and data == "CUT":
@@ -949,15 +1023,27 @@ class Builder:
         return f
 
     def _supported(self, c: Candidate) -> bool:
-        return not (self._features(c) & self.bad_features)
+        if c.key() in self.bad_keys or self._features(c) & self.bad_features:
+            return False
+        if self.engine == 2:
+            return engine2.valid(engine2.translate_section(c.args, self.lua_blobs))
+        return True
 
     def _screen_batch(self, st: dict, assign: list) -> None:
         assign = [a for a in assign if self._supported(a[3])]
         if not assign:
             return
-        sections = [["--filter-tcp=443", f"--hostlist-domains={host}"] + st[k][0].extra + c.args
+        sections = [["--filter-tcp=443", f"--hostlist-domains={self._dom(host)}"] + st[k][0].extra + c.args
                     for k, host, _m, c in assign]
         if not self._start(sections):
+            if len(assign) == 1 and self.engine == 2:
+                # zapret2 падает и на несуществующей Lua-функции уже после запуска — виноват сам вариант,
+                # а не «параметр», и запрещать похожие варианты нельзя
+                k, _h, _m, c = assign[0]
+                st[k][1].tried += 1
+                self.bad_keys.add(c.key())
+                self.on_log(f"вариант не запускается — пропущен: {c.label}")
+                return
             if len(assign) == 1:          # этот вариант winws не понимает — пропускаем
                 c = assign[0][3]
                 st[assign[0][0]][1].tried += 1
@@ -975,13 +1061,33 @@ class Builder:
             self._screen_batch(st, assign[:half])
             self._screen_batch(st, assign[half:])
             return
-        for _k, _h, _m, c in assign:
-            self.good_features |= self._features(c)
         try:
             with ThreadPoolExecutor(max_workers=min(32, len(assign))) as ex:
                 oks = list(ex.map(lambda a: self._screen_check(a[1], a[2], self.screen_timeout), assign))
+            died = not self.zap.own_process_alive()
+            tail = [ln for ln in self.zap.process_output()[-6:] if ln.strip()]
         finally:
             self.zap.stop_process()
+        lua_err = [ln for ln in tail if "LUA ERROR" in ln or "desync function" in ln]
+        if lua_err and not died:
+            log.detail("winws2: " + " | ".join(lua_err[-2:]))
+        if died:
+            # zapret2 сообщает о несуществующей Lua-функции уже после «capture is started» и завершается.
+            # Ищем виновника делением пополам, как при ошибке запуска.
+            if tail:
+                log.detail("winws завершился во время проверки: " + " | ".join(tail))
+            if len(assign) == 1:
+                k, _h, _m, c = assign[0]
+                st[k][1].tried += 1
+                self.bad_keys.add(c.key())
+                self.on_log(f"вариант роняет winws — пропущен: {c.label}")
+                return
+            half = len(assign) // 2
+            self._screen_batch(st, assign[:half])
+            self._screen_batch(st, assign[half:])
+            return
+        for _k, _h, _m, c in assign:
+            self.good_features |= self._features(c)
         for (k, host, _m, c), ok in zip(assign, oks):
             g, r = st[k]
             r.tried += 1
@@ -1036,7 +1142,8 @@ class Builder:
                     break
                 self._tick("Перепроверка: " + "; ".join(f"{st[k][0].title} — {c.label}" for k, c in batch))
                 sections = [["--filter-tcp=80,443",
-                             "--hostlist-domains=" + ",".join(st[k][0].filter_domains or st[k][0].targets)]
+                             "--hostlist-domains=" + ",".join(self._dom(d) for d in
+                                                              (st[k][0].filter_domains or st[k][0].targets))]
                             + st[k][0].extra + c.args for k, c in batch]
                 if not self._start(sections):
                     break
@@ -1124,7 +1231,503 @@ class Builder:
                 if r.winner:
                     g.done = True
 
+    def _dom(self, host: str) -> str:
+        return ("^" + host) if host in self.exact_hosts else host
+
+    def _search(self, active: dict, state: dict, ts: bool, bin_dir, rounds: int) -> None:
+        """Перебор по этапам для групп active (общий для обычного подбора и подбора по автотесту)."""
+        _TS["on"] = ts
+        total_variants = sum(sum(len(c) for _n, c in g.stages) for g, _ in active.values())
+        per_round = max(1, sum(len(g.probes_ready) for g, _ in active.values()))
+        self._total = 3 + total_variants // per_round + 8 * rounds
+        n_stages = max((len(g.stages) for g, _ in active.values()), default=0)
+
+        # идём по этапам (метод → фейк → seqovl → искажение → TTL); после каждого подтверждаем.
+        for si in range(n_stages):
+            if not active or self.cancel.is_set():
+                break
+            round_active = {}
+            for k, (g, r) in active.items():
+                if g.done or si >= len(g.stages):
+                    continue
+                name, cands = g.stages[si]
+                g.pool = [c for c in cands if self._supported(c)]
+                g.pos, g.cpos, g.finalists = 0, 0, []
+                self.log_detail(f"{g.title}: этап «{name}» — {len(g.pool)} вариантов")
+                round_active[k] = (g, r)
+            if not round_active:
+                continue
+            self._screen(round_active, 6 if self.thorough else 3)
+            self._confirm(round_active, rounds)
+            # нашли рабочий — пробуем докрутить до большей стабильности, затем группа готова
+            found = {k: v for k, v in round_active.items() if v[1].winner and not v[0].done}
+            self._harden(found, bin_dir, rounds)
+            for k, (g, r) in found.items():
+                g.done = True
+            active = {k: v for k, v in active.items() if not v[0].done}
+
+        # доводка «почти рабочих»: варианты, прошедшие большую часть проверок, улучшаем соседними
+        # значениями осей — дешевле и точнее, чем перебирать всё заново
+        self._near_miss(active, bin_dir, rounds)
+        active = {k: v for k, v in active.items() if not v[0].done}
+
+        # комбинаторный добор: вокруг фейков/методов, что хоть раз прошли отсев, крутим
+        # повторы, seqovl, искажение и TTL ВМЕСТЕ — так находятся редкие рабочие сочетания
+        combo = {k: v for k, v in active.items() if not v[0].done}
+        if combo and not self.cancel.is_set():
+            allpassed = []
+            for _k, (g, _r) in state.items():           # находки любых групп — ТСПУ один на всех
+                allpassed += getattr(g, "passed", [])
+            fakes = promising_fakes(allpassed)
+            desyncs = promising_desyncs(allpassed)
+            for k, (g, r) in combo.items():
+                cands = [c for c in combo_stage(fakes, desyncs, ts, bin_dir, self.thorough)
+                         if self._supported(c)]
+                g.pool, g.pos, g.cpos, g.finalists = cands, 0, 0, []
+                self.log_detail(f"{g.title}: комбинаторный добор — {len(cands)} вариантов "
+                                f"(фейки: {len(fakes)}, методы: {len(desyncs)})")
+            # если в группе ни один вариант не прошёл даже отсев — вероятна блокировка по IP:
+            # ограничиваем добор парой минут, а не перебираем сотни вариантов
+            hopeless = all(not getattr(g, "passed", []) for g, _r in combo.values())
+            if hopeless:
+                self.log_detail("ни один вариант не прошёл даже отсев — добор ограничен (похоже на блокировку по IP)")
+            self._screen(combo, 4 if self.thorough else 2, max_rounds=60 if hopeless else 80)
+            self._confirm(combo, rounds)
+            self._near_miss({k: v for k, v in combo.items() if not v[1].winner}, bin_dir, rounds)
+            self._harden({k: v for k, v in combo.items() if v[1].winner and not v[0].done}, bin_dir, rounds)
+            for k, (g, r) in combo.items():
+                g.done = True
+
+    # ------------------------------------------------------------ подбор по результатам автотеста
+    def _loaded_strategies(self) -> list:
+        try:
+            return [s for s in self.zap.strategies() if not s.error and s.template]
+        except Exception:
+            return []
+
+    def can_assemble(self) -> bool:
+        """Есть ли пригодные результаты автотеста: на этой версии zapret, для установленных стратегий и при тех
+        же настройках IPSet / YouTube WS."""
+        if not self.autotest:
+            return False
+        ver = self.version or self.zap.version()
+        try:
+            self._pre_plan = knowledge.build_plan(self._loaded_strategies(), self.autotest, ver, self.zap.context(),
+                                                  {}, context=knowledge.context_fingerprint(self.zap))
+        except Exception as e:  # noqa: BLE001
+            log.detail(f"разбор автотеста не удался: {e}")
+            return False
+        if not self._pre_plan.usable and self._pre_plan.note:
+            self.on_log(f"подбор без опоры на автотест: {self._pre_plan.note}")
+        return self._pre_plan.usable
+
+    def _hint_candidates(self, plan: knowledge.Plan) -> list[Candidate]:
+        """Приёмы всех проверенных стратегий — первыми в очереди перебора для «пробелов»: сочетание, которое
+        у пользователя открыло хоть что-то, вероятнее сработает и на соседнем адресе (ТСПУ один)."""
+        ctx = self.zap.context()
+        by_name = {s.name: s for s in self._loaded_strategies()}
+        opened: dict[str, int] = {}
+        for h, per in plan.per_host.items():
+            for n, ok in per.items():
+                if ok:
+                    opened[n] = opened.get(n, 0) + 1
+        out, seen = [], set()
+        for n in sorted(plan.tested, key=lambda x: -opened.get(x, 0)):
+            if n not in by_name:
+                continue
+            for sec in knowledge.parse_sections(by_name[n].template, ctx):
+                if not sec.is_action or not sec.transferable:
+                    continue
+                if any(t.startswith("--filter-udp=") for t in sec.resolved) and \
+                        not any(t.startswith("--filter-tcp=") for t in sec.resolved):
+                    continue
+                el = self._own_blobs(list(sec.element), by_name[n].template)
+                k = " ".join(el)
+                if k in seen or "%" in k.replace("%BIN%", "").replace("%LUA%", ""):
+                    continue
+                seen.add(k)
+                lab = engine2.label(el) if engine2.is_native(el) else \
+                    _desync_label(next((t.split("=", 1)[1] for t in el if t.startswith("--dpi-desync=")), "?"))
+                out.append(Candidate(el, f"из «{n}»: {lab}", len(el), "из ваших стратегий"))
+        return out
+
+    def _emit_plan(self, plan: knowledge.Plan) -> None:
+        base = GroupResult("base", f"Основа: «{plan.base}»", state="найдено", targets=list(plan.base_ok))
+        base.winner = Candidate([], f"«{plan.base}» без изменений", 0, "основа")
+        base.stability = 1.0
+        base.note = (f"По автотесту открывает {len(plan.base_ok)} из {len(plan.hosts)} адресов. "
+                     "Всё, что она уже умеет (QUIC, голос Discord, игры), остаётся как есть.")
+        if plan.ws_hosts:
+            base.note += (" Видеопоток (" + ", ".join(plan.ws_hosts) + ") обслуживает режим YouTube WS — его "
+                          "подбор не трогает; автотест для него может ошибаться, проверяйте видео по факту.")
+        self.results["base"] = base
+        self.on_group(base)
+        for i, el in enumerate(plan.borrowed):
+            r = GroupResult(f"b{i}", f"Из «{el.strategy}»", state="найдено", targets=list(el.hosts))
+            lab = engine2.label(el.tokens) if engine2.is_native(el.tokens) else \
+                _desync_label(next((t.split("=", 1)[1] for t in el.tokens if t.startswith("--dpi-desync=")), "?"))
+            r.winner = Candidate(list(el.tokens), f"из «{el.strategy}»: {lab}", len(el.tokens), "из автотеста")
+            r.stability = 1.0
+            r.note = "В автотесте эти адреса открылись именно с этой стратегией — её приём переносится для них."
+            self.results[r.key] = r
+            self.on_group(r)
+        self.log_detail(f"по автотесту: основа «{plan.base}» ({len(plan.base_ok)} из {len(plan.hosts)}), "
+                        f"из других стратегий — {sum(len(e.hosts) for e in plan.borrowed)} адресов, "
+                        f"подобрать заново — {len(plan.gap_hosts())}")
+        for el in plan.borrowed:
+            self.log_detail(f"  из «{el.strategy}»: {', '.join(el.hosts)}")
+        if plan.gap_hosts():
+            self.log_detail("  не открыла ни одна стратегия: " + ", ".join(plan.gap_hosts()))
+
+    def _own_blobs(self, element: list[str], template: str) -> list[str]:
+        """Если приём ссылается на фейк, который в его стратегии определён иначе, чем у нас при проверке
+        (например, zero4 = 0x0F против 0x00000000), — проверяем его с его фейком под другим именем."""
+        if self.engine != 2:
+            return element
+        mine = {knowledge.blob_def_name(b): b for b in self.blob_defs}
+        for d in knowledge._blobs_for(element, template):
+            n = knowledge.blob_def_name(d)
+            if n not in mine:
+                self.blob_defs.append(d)
+                mine[n] = d
+            elif mine[n] != d and d.startswith("--blob="):
+                same = next((x for x, v in mine.items() if v.split(":", 1)[1:] == d.split(":", 1)[1:]
+                             and x.startswith(n)), None)
+                if not same:
+                    k = 2
+                    while f"{n}_{k}" in mine:
+                        k += 1
+                    same = f"{n}_{k}"
+                    nd = d.replace(f"--blob={n}:", f"--blob={same}:", 1)
+                    self.blob_defs.append(nd)
+                    mine[same] = nd
+                element = knowledge._rename_blob(element, n, same)
+        return element
+
+    def _blobs_needed(self, tokens: list[str]) -> list[str]:
+        names = {m for t in tokens for m in re.findall(r"(?:blob|seqovl_pattern|pattern)=([A-Za-z_]\w*)", t)}
+        return [b for b in self.blob_defs if knowledge.blob_def_name(b) in names]
+
+    def _override_tokens(self, c: Candidate) -> list[str]:
+        """Параметры найденного варианта в синтаксисе установленного zapret."""
+        if self.engine == 2:
+            return engine2.translate_section(list(c.args), self.lua_blobs)
+        return list(c.args)
+
+    def _ab_overrides(self) -> None:
+        """Каждую заплатку проверяем в составе стратегии против той же стратегии без неё — на её адресах, трижды.
+        Остаётся только то, что даёт больше открытых проверок: одиночный успех при отборе или в автотесте мог
+        быть случайностью, а в составе стратегии приём может вести себя иначе."""
+        assert self.plan is not None
+        items = [o for o in self.overrides + self.gap_overrides]
+        if not items:
+            return
+        for o in items:
+            if self.cancel.is_set():
+                return
+            hosts = [h for h in o[0] if _PIN.get(h)]
+            if not hosts:
+                continue
+            g = Group("ab", "ab", hosts, [], set(hosts))
+            cur = [x for x in self.overrides + self.gap_overrides]
+            without = [x for x in cur if x is not o]
+            self._tick(f"Проверяю в составе стратегии: {', '.join(hosts[:3])}" + ("…" if len(hosts) > 3 else ""))
+            all_hosts = self.plan.hosts + self.plan.base_ok
+            t_with = knowledge.patch_template(self.plan.base_template, knowledge.order_overrides(cur), self.engine,
+                                              all_hosts)
+            t_without = knowledge.patch_template(self.plan.base_template, knowledge.order_overrides(without),
+                                                 self.engine, all_hosts)
+            w = self._full_probe(t_with, g, rounds=3)
+            wo = self._full_probe(t_without, g, rounds=3)
+            if self.cancel.is_set():
+                return
+            gain = (not w.start_failed and w.total and
+                    w.ok / w.total > (wo.ok / wo.total if wo.total and not wo.start_failed else 0))
+            label = "пропуск без обхода" if not o[2] else (engine2.label(o[2]) if engine2.is_native(o[2]) else
+                                                           " ".join(o[2])[:80])
+            self.log_detail(f"в составе стратегии {', '.join(hosts)}: с находкой {w.ok} из {w.total}, без неё "
+                            f"{wo.ok} из {wo.total} — " + ("оставляю" if gain else "убираю") + f" ({label})")
+            if gain:
+                continue
+            if o in self.overrides:
+                self.overrides.remove(o)
+            else:
+                self.gap_overrides.remove(o)
+            for r in self.results.values():
+                if r.key != "base" and r.winner and set(r.targets) & set(o[0]):
+                    r.note = ((r.note + " ") if r.note else "") + (
+                        f"В составе стратегии не дала выигрыша ({w.ok} из {w.total} против {wo.ok} из {wo.total}) — "
+                        "не включена.")
+                    r.state = "не найдено"
+                    self.on_group(r)
+
+    def _starts(self, template: str) -> bool:
+        """Запускается ли стратегия вообще (без проверки сайтов)."""
+        from .strategy import Strategy
+        try:
+            self.zap.start(Strategy("проверка запуска", self.zap.root / "_compare.bat", template), wait=2.5)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.detail(f"не запускается: {e}")
+            return False
+        finally:
+            self.zap.stop_process()
+
+    @staticmethod
+    def _handles_http(tokens: list[str]) -> bool:
+        """Действует ли приём и на обычный HTTP (порт 80). Приёмы zapret2 — только если в --payload есть http."""
+        if not engine2.is_native(tokens):
+            return True
+        pays = [t.split("=", 1)[1] for t in tokens if t.startswith("--payload=")]
+        return any(p in ("all", "known") or "http" in p for v in pays for p in v.split(","))
+
+    def _run_assembled(self) -> dict[str, GroupResult]:
+        _PIN.clear()
+        st = self.zap.status()
+        prev_service = st.service_state == "RUNNING"
+        prev_session = st.strategy if st.source in ("app", "external") else ""
+        ts = winutil.tcp_timestamps() is not False
+        _TS["on"] = ts
+        bin_dir = self.zap.bin_dir
+        ver = self.version or self.zap.version()
+        strategies = self._loaded_strategies()
+        fp = knowledge.context_fingerprint(self.zap)
+        rounds = 3
+        try:
+            self.zap.stop_all(unload_driver=False)
+            self._total = 12
+            self._tick("Разбираю результаты автотеста")
+            extra = []
+            if "sites" in self.keys:
+                extra = self._pick_sites()
+                if extra:
+                    self.on_log("свои сайты (автотест их не проверял): " + ", ".join(extra))
+            pre = self._pre_plan or knowledge.build_plan(strategies, self.autotest, ver, self.zap.context(), {},
+                                                         extra, context=fp)
+            # адреса нужны, чтобы понять, какие сайты обслуживает секция IPSet
+            self._pin_with_donors(list(pre.hosts) + extra, list(default_groups().values()))
+            ips = {h: _PIN.get(h) or [] for h in list(pre.hosts) + extra}
+            plan = knowledge.build_plan(strategies, self.autotest, ver, self.zap.context(), ips, extra, context=fp)
+            self.plan = plan
+            self.skipped_hosts.update(plan.skipped)
+            if self.engine == 2:
+                std = {Path(a.split("@", 1)[1]).name for a in engine2.lua_init_args(self.zap.lua_dir)}
+                g0 = knowledge.split_globals(split_sections(tokenize(plan.base_template))[0])[0]
+                self.base_globals = [
+                    t for t in tokenize(resolve(" ".join(g0), self.zap.context())) if
+                    not t.startswith(("--wf-tcp", "--wf-udp", "--wf-raw", "--blob"))
+                    and not (t.startswith("--lua-init=@") and Path(t.split("@", 1)[1].strip('"')).name in std)]
+                self.base_globals = [t.replace('"', "") for t in self.base_globals]
+            self.overrides = [(list(el.hosts), el.filter_tcp, list(el.tokens), list(el.blobs))
+                              for el in plan.borrowed]
+            self._emit_plan(plan)
+            gaps: dict[str, list[str]] = {r: list(h) for r, h in plan.gaps.items()}
+            if not plan.borrowed and not plan.gaps and not extra:
+                self.nothing_to_do = True
+                self.log_detail(f"«{plan.base}» по автотесту открывает все адреса — дособирать нечего")
+                return self.results
+
+            # 1. собранная стратегия целиком: запускается ли и подтвердились ли перенесённые приёмы
+            allg = Group("all", "Все адреса", list(plan.hosts), [], set(plan.hosts))
+            self._pin_with_donors(allg.targets, list(default_groups().values()))
+            for h in allg.targets:
+                if not _PIN.get(h):
+                    self.skipped_hosts[h] = "адрес не определился (DNS) — проверить нельзя"
+            allg.targets = [h for h in allg.targets if _PIN.get(h)]
+            allg.big = set(allg.targets)
+            ctx = self.zap.context()
+            base_secs = knowledge.parse_sections(plan.base_template, ctx)
+            cache = knowledge.ListCache()
+
+            def role_of(h: str) -> str:
+                sec, _ = knowledge.section_for(base_secs, h, _PIN.get(h) or [], cache)
+                return sec.role if sec else knowledge.NONE_ROLE
+
+            moved: list[str] = []
+            if self.overrides and not self._starts(self.strategy_template()):
+                # какая-то заплатка не даёт стратегии запуститься — оставляем только те, с которыми запускается
+                self.log_detail("собранная стратегия не запускается — проверяю заплатки по одной")
+                if not self._starts(plan.base_template):
+                    raise RuntimeError(f"стратегия-основа «{plan.base}» не запускается — проверьте её автотестом")
+                kept, all_ov = [], list(self.overrides)
+                for o in all_ov:
+                    self.overrides = kept + [o]
+                    if self._starts(self.strategy_template()):
+                        kept.append(o)
+                    else:
+                        moved += o[0]
+                        self.log_detail("заплатка не запускается, её адреса подбираю заново: " + ", ".join(o[0]))
+                self.overrides = kept
+            if self.cancel.is_set():
+                self.cancelled = True
+                return self.results
+            self._tick("Проверяю собранную стратегию целиком")
+            pr = self._full_probe(self.strategy_template(), allg, rounds=1)
+            if pr.start_failed:
+                raise RuntimeError("собранная стратегия не запустилась — подбор остановлен, чтобы не сохранить "
+                                   "неработающую стратегию")
+            if self.cancel.is_set():
+                self.cancelled = True
+                return self.results
+            bad = {f.split(" ", 1)[0] for f in pr.fails}
+            self.log_detail(f"собранная стратегия: {pr.ok} из {pr.total} проверок"
+                            + (f"; не открылись: {', '.join(sorted(bad))}" if bad else ""))
+            ws = set(plan.ws_served) | {h for h in bad if role_of(h) == knowledge.WS_ROLE}
+            for i, (hosts, ports, toks, blobs) in enumerate(self.overrides):
+                fail = [h for h in hosts if h in bad]
+                if fail:
+                    self.overrides[i] = ([h for h in hosts if h not in bad], ports, toks, blobs)
+                    moved += fail
+            for i, el in enumerate(plan.borrowed):
+                r = self.results.get(f"b{i}")
+                left = [h for h in el.hosts if h not in moved]
+                if r and left != el.hosts:
+                    gone = [h for h in el.hosts if h in moved]
+                    r.targets = left
+                    r.note = ("В составе новой стратегии не открылись " + ", ".join(gone) + " — их подбираю заново."
+                              if left else "В составе новой стратегии приём не сработал — эти адреса подбираю заново.")
+                    if not left:
+                        r.state, r.winner = "не найдено", None
+                    self.on_group(r)
+            self.overrides = [o for o in self.overrides if o[0]]
+            # видеопоток в режиме YouTube WS не трогаем: заплатка перед профилем WS отняла бы у него трафик
+            for h in moved + [h for h in plan.base_ok if h in bad]:
+                if h not in ws:
+                    gaps.setdefault(role_of(h), []).append(h)
+            for role in list(gaps):
+                # в пробелах остаётся только то, что не открылось и в собранной стратегии
+                gaps[role] = [h for h in dict.fromkeys(gaps[role]) if h in bad and h not in ws]
+                if not gaps[role]:
+                    del gaps[role]
+
+            # 2. перебор только для того, что не открыла ни одна стратегия
+            state: dict = {}
+            hints = self._hint_candidates(plan)
+            gap_all = [h for hs in gaps.values() for h in hs]
+            # проверочные секции разных адресов не должны перехватывать друг друга
+            self.exact_hosts = {h for h in gap_all if any(o != h and o.endswith("." + h) for o in gap_all)}
+            # каждый адрес подбирается отдельно: вариант засчитывается, если открыл ЭТОТ адрес, — один
+            # неоткрываемый адрес больше не «топит» рабочие приёмы для остальных; одинаковые находки потом
+            # сливаются в одну секцию
+            per_host = [(role, [h]) for role, hosts in gaps.items() for h in hosts]
+            for i, (role, hosts) in enumerate(per_host):
+                k = f"gap{i}"
+                title = hosts[0] if len(hosts) == 1 else knowledge.role_title(role, hosts)
+                g = Group(k, title, list(hosts), list(hosts), set(hosts), probes=list(hosts))
+                g.stages = ([("приёмы из ваших стратегий", hints)] if hints else []) + \
+                    build_pool("sites", [], ts, self.thorough, bin_dir, self.engine, set(self.lua_blobs.values()))
+                g.pool, g.pos, g.cpos = [], 0, 0
+                g.finalists, g.probes_ready, g.done, g.best_time = [], [], False, 0.0
+                g.passed, g.partials, g.base_codes = [], [], {}
+                r = GroupResult(k, f"Подобрать: {g.title}", targets=list(hosts))
+                r.note = knowledge.role_title(role, hosts) if len(hosts) == 1 else ""
+                self.results[k] = r
+                state[k] = (g, r)
+            passthrough: set = set()
+            if state:
+                self._tick("Проверка без обхода: что и как заблокировано")
+                self._baseline(state)
+                active = {}
+                for k, (g, r) in state.items():
+                    if g.probes_ready:
+                        r.state = "проверка"
+                        r.baseline = f"Без обхода заблокировано адресов: {len(g.probes_ready)}"
+                        self.on_group(r)
+                        active[k] = (g, r)
+                        continue
+                    codes = [g.base_codes.get(h, ("?", "?")) for h in g.targets]
+                    if codes and all(t in ("OK", "UNSUP") and d == "OK" for t, d in codes):
+                        # без обхода открываются, а со стратегией — нет: их ломает сама основа.
+                        # Секция без приёма пропускает их как есть (zapret это допускает).
+                        r.state = "найдено"
+                        r.winner = Candidate([], "пропускать без обхода", 0, "пропуск")
+                        r.stability = 1.0
+                        r.note = ("без обхода эти адреса открываются, а стратегия им мешала — в новой стратегии "
+                                  "они идут напрямую (HTTPS)")
+                        same = next((o for o in self.gap_overrides if o[1] == "443" and not o[2]), None)
+                        if same:
+                            same[0].extend(h for h in g.targets if h not in same[0])
+                        else:
+                            self.gap_overrides.append((list(g.targets), "443", [], []))
+                        passthrough.add(k)
+                    else:
+                        why = {"SSL": "ошибка сертификата — похоже на заглушку провайдера или подмену DNS",
+                               "DNS": "адрес не определяется", "ERROR": "соединение обрывается",
+                               "CERT": "сертификат выдан не на это имя — сайта по этому адресу нет"}
+                        reasons = sorted({why.get(t, t) for t, _d in codes if t not in ("OK", "UNSUP")}
+                                         | {why.get(d, d) for t, d in codes if t in ("OK", "UNSUP") and d != "OK"})
+                        r.state = "не найдено"
+                        r.note = ("не открываются и без обхода (" + "; ".join(reasons) + ") — это не блокировка "
+                                  "DPI, обходом не исправить")
+                        self.unsolved += list(g.targets)
+                    self.on_group(r)
+                self._search(active, state, ts, bin_dir, rounds)
+                for k, (g, r) in active.items():
+                    if r.state == "проверка":
+                        r.state = "найдено" if r.winner else ("остановлено" if self.cancel.is_set() else "не найдено")
+                        if not r.winner and not self.cancel.is_set():
+                            r.note = ("ни один вариант не открыл эти адреса — возможно, они заблокированы по IP "
+                                      "(обходом такое не пробивается)")
+                    if r.winner and k not in passthrough:
+                        toks = self._override_tokens(r.winner)
+                        ports = "80,443" if self._handles_http(toks) else "443"
+                        same = next((o for o in self.gap_overrides if o[1] == ports and o[2] == toks), None)
+                        if same:
+                            same[0].extend(h for h in g.targets if h not in same[0])
+                        else:
+                            self.gap_overrides.append((list(g.targets), ports, toks, self._blobs_needed(toks)))
+                    elif not r.winner:
+                        self.unsolved += list(g.targets)
+                    self.on_group(r)
+            if self.cancel.is_set():
+                self.cancelled = True
+                return self.results
+
+            # 3. каждая находка — в составе стратегии против той же стратегии без неё
+            self._ab_overrides()
+            if self.cancel.is_set():
+                self.cancelled = True
+                return self.results
+            # 4. честное сравнение: собранная стратегия против основы на тех же адресах
+            if self.overrides or self.gap_overrides:
+                self._tick("Сравнение с основой")
+                new = self._full_probe(self.strategy_template(), allg, rounds=3)
+                old = self._full_probe(plan.base_template, allg, rounds=3)
+                if not self.cancel.is_set() and not new.start_failed and new.total and old.total:
+                    self.compare = {"new": (new.ok, new.total), "best": (plan.base, old.ok, old.total)}
+                    self.log_detail(f"сравнение: собранная {new.ok} из {new.total}, «{plan.base}» {old.ok} из {old.total}")
+                    if new.ok / new.total <= old.ok / old.total:
+                        # хуже или так же — новая стратегия не нужна
+                        self.no_gain = True
+                        self.log_detail("собранная стратегия не лучше основы — не сохраняю")
+                        self.overrides, self.gap_overrides = [], []
+                if self.cancel.is_set():
+                    self.cancelled = True
+            elif not self.unsolved and not state:
+                # всё, что казалось пробелом, в собранной (= основе) стратегии открылось
+                self.nothing_to_do = True
+        finally:
+            self.zap.stop_process()
+            restored = False
+            try:
+                if prev_service:
+                    self.zap.service_start()
+                    restored = True
+                elif prev_session:
+                    s = self.zap.strategy(prev_session)
+                    if s:
+                        self.zap.start(s)
+                        restored = True
+            except Exception:
+                pass
+            if not restored:
+                self.zap.unload_driver()
+        self.on_progress("", self._total, self._total)
+        return self.results
+
     def run(self) -> dict[str, GroupResult]:
+        if self.can_assemble():
+            return self._run_assembled()
         _PIN.clear()                              # адреса могли смениться с прошлого подбора
         groups = default_groups()
         st = self.zap.status()
@@ -1139,7 +1742,7 @@ class Builder:
         for k in self.keys:
             g = groups[k]
             self.results[k] = GroupResult(k, g.title, targets=list(g.targets))
-            g.stages = build_pool(k, named, ts, self.thorough, bin_dir)
+            g.stages = build_pool(k, named, ts, self.thorough, bin_dir, self.engine, set(self.lua_blobs.values()))
             g.pool, g.pos, g.cpos = [], 0, 0
             g.finalists, g.probes_ready, g.done, g.best_time = [], [], False, 0.0
             g.passed = []
@@ -1178,66 +1781,7 @@ class Builder:
                 log.detail(f"{g.title}: заблокированы " + ", ".join(f"{h} ({m})" for h, m in g.probes_ready))
                 self.on_group(r)
                 active[k] = (g, r)
-            total_variants = sum(sum(len(c) for _n, c in g.stages) for g, _ in active.values())
-            per_round = max(1, sum(len(g.probes_ready) for g, _ in active.values()))
-            self._total = 3 + total_variants // per_round + 8 * rounds
-            n_stages = max((len(g.stages) for g, _ in active.values()), default=0)
-
-            # идём по этапам (метод → фейк → seqovl → искажение → TTL); после каждого подтверждаем.
-            for si in range(n_stages):
-                if not active or self.cancel.is_set():
-                    break
-                round_active = {}
-                for k, (g, r) in active.items():
-                    if g.done or si >= len(g.stages):
-                        continue
-                    name, cands = g.stages[si]
-                    g.pool = [c for c in cands if self._supported(c)]
-                    g.pos, g.cpos, g.finalists = 0, 0, []
-                    self.log_detail(f"{g.title}: этап «{name}» — {len(g.pool)} вариантов")
-                    round_active[k] = (g, r)
-                if not round_active:
-                    continue
-                self._screen(round_active, 6 if self.thorough else 3)
-                self._confirm(round_active, rounds)
-                # нашли рабочий — пробуем докрутить до большей стабильности, затем группа готова
-                found = {k: v for k, v in round_active.items() if v[1].winner and not v[0].done}
-                self._harden(found, bin_dir, rounds)
-                for k, (g, r) in found.items():
-                    g.done = True
-                active = {k: v for k, v in active.items() if not v[0].done}
-
-            # доводка «почти рабочих»: варианты, прошедшие большую часть проверок, улучшаем соседними
-            # значениями осей — дешевле и точнее, чем перебирать всё заново
-            self._near_miss(active, bin_dir, rounds)
-            active = {k: v for k, v in active.items() if not v[0].done}
-
-            # комбинаторный добор: вокруг фейков/методов, что хоть раз прошли отсев, крутим
-            # повторы, seqovl, искажение и TTL ВМЕСТЕ — так находятся редкие рабочие сочетания
-            combo = {k: v for k, v in active.items() if not v[0].done}
-            if combo and not self.cancel.is_set():
-                allpassed = []
-                for _k, (g, _r) in state.items():           # находки любых групп — ТСПУ один на всех
-                    allpassed += getattr(g, "passed", [])
-                fakes = promising_fakes(allpassed)
-                desyncs = promising_desyncs(allpassed)
-                for k, (g, r) in combo.items():
-                    cands = [c for c in combo_stage(fakes, desyncs, ts, bin_dir, self.thorough)
-                             if self._supported(c)]
-                    g.pool, g.pos, g.cpos, g.finalists = cands, 0, 0, []
-                    self.log_detail(f"{g.title}: комбинаторный добор — {len(cands)} вариантов "
-                                    f"(фейки: {len(fakes)}, методы: {len(desyncs)})")
-                # если в группе ни один вариант не прошёл даже отсев — вероятна блокировка по IP:
-                # ограничиваем добор парой минут, а не перебираем сотни вариантов
-                hopeless = all(not getattr(g, "passed", []) for g, _r in combo.values())
-                if hopeless:
-                    self.log_detail("ни один вариант не прошёл даже отсев — добор ограничен (похоже на блокировку по IP)")
-                self._screen(combo, 4 if self.thorough else 2, max_rounds=60 if hopeless else 80)
-                self._confirm(combo, rounds)
-                self._near_miss({k: v for k, v in combo.items() if not v[1].winner}, bin_dir, rounds)
-                self._harden({k: v for k, v in combo.items() if v[1].winner and not v[0].done}, bin_dir, rounds)
-                for k, (g, r) in combo.items():
-                    g.done = True
+            self._search(active, state, ts, bin_dir, rounds)
 
             for k, (g, r) in state.items():
                 if r.state == "проверка":
@@ -1281,10 +1825,11 @@ class Builder:
             try:
                 self.zap.start(Strategy("сравнение", self.zap.root / "_compare.bat", template), wait=2.5)
                 time.sleep(0.5)
-                pr = probe_group(g, self.timeout, self.cancel)
+                pr = probe_group(g, self.timeout, self.cancel, retry=True)
             except Exception as e:  # noqa: BLE001
                 self.on_log(f"сравнение: не удалось запустить стратегию — {e}")
-                pr = Probe(total=1)
+                pr = Probe(total=1, start_failed=True)
+                total.start_failed = True
             finally:
                 self.zap.stop_process()
             total.ok += pr.ok
@@ -1410,6 +1955,10 @@ class Builder:
             self.on_log(f"проверка подобранной стратегии целиком: {new.ok} из {new.total}")
 
     def strategy_template(self) -> str:
+        if self.plan is not None:
+            return knowledge.patch_template(self.plan.base_template,
+                                            knowledge.order_overrides(self.overrides + self.gap_overrides),
+                                            self.engine, self.plan.hosts + self.plan.base_ok)
         inherit = section_args(self.inherit_template) if self.inherit_template else {}
         engine = getattr(self.zap, "engine", 1)
         blobs = engine2.blob_names(self.zap.lua_dir) if engine == 2 else None
