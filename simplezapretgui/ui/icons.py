@@ -89,27 +89,36 @@ LOGO_OFF = "#6B7B8E"
 
 # Знак приложения: «разделённый пакет» — красная и зелёная половинки (выключено → включено),
 # тёмный фон между ними складывается в букву Z. Макет 104×104, подложка со скруглением 18,
-# у треугольников скруглён только острый угол внутри подложки (радиус 4). Внешняя обводка
+# у треугольников скруглён только острый угол внутри подложки (радиус 4). Синяя внешняя обводка
 # замыкает верхнюю и нижнюю полосы Z — без неё на тёмном фоне они сливались с ним.
-LOGO_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 104 104">'
-    '<defs><clipPath id="p"><rect width="104" height="104" rx="18"/></clipPath></defs>'
-    '<rect width="104" height="104" rx="18" fill="#151D27"/>'
-    '<g clip-path="url(#p)">'
-    '<path d="M0 16 H76.79 A4 4 0 0 1 79.07 23.29 L0 78 Z" fill="#DD4C4C"/>'
-    '<path d="M104 88 H27.21 A4 4 0 0 1 24.93 80.71 L104 26 Z" fill="#3FD49B"/>'
-    '</g>'
-    '<rect x="2" y="2" width="100" height="100" rx="16" fill="none" stroke="#6A82A3" stroke-width="4"/>'
-    '</svg>')
+LOGO_OUTLINE = "#5AB0FF"
+
+
+def logo_svg(px: float = 104) -> str:
+    """SVG знака для отрисовки в px точек: обводка не тоньше ~1,6 px, иначе на 16–32 px она пропадает."""
+    w = max(4.0, 1.6 * 104 / max(px, 1))
+    h = w / 2
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 104 104">'
+        '<defs><clipPath id="p"><rect width="104" height="104" rx="18"/></clipPath></defs>'
+        '<rect width="104" height="104" rx="18" fill="#151D27"/>'
+        '<g clip-path="url(#p)">'
+        '<path d="M0 16 H76.79 A4 4 0 0 1 79.07 23.29 L0 78 Z" fill="#DD4C4C"/>'
+        '<path d="M104 88 H27.21 A4 4 0 0 1 24.93 80.71 L104 26 Z" fill="#3FD49B"/>'
+        '</g>'
+        f'<rect x="{h:.2f}" y="{h:.2f}" width="{104 - w:.2f}" height="{104 - w:.2f}" rx="{18 - h:.2f}" '
+        f'fill="none" stroke="{LOGO_OUTLINE}" stroke-width="{w:.2f}"/>'
+        '</svg>')
 
 
 def logo_pixmap(size: int, dpr: int = 2) -> QPixmap:
     """Знак приложения: size — логический размер, dpr — плотность (для файла .ico — 1)."""
-    pm = QPixmap(size * dpr, size * dpr)
+    px = size * dpr
+    pm = QPixmap(px, px)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    QSvgRenderer(QByteArray(LOGO_SVG.encode())).render(p, QRectF(0, 0, size * dpr, size * dpr))
+    QSvgRenderer(QByteArray(logo_svg(px).encode())).render(p, QRectF(0, 0, px, px))
     p.end()
     pm.setDevicePixelRatio(dpr)
     return pm
