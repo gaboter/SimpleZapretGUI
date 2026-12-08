@@ -99,7 +99,7 @@ LOGO_SVG = (
     '<path d="M0 16 H76.79 A4 4 0 0 1 79.07 23.29 L0 78 Z" fill="#DD4C4C"/>'
     '<path d="M104 88 H27.21 A4 4 0 0 1 24.93 80.71 L104 26 Z" fill="#3FD49B"/>'
     '</g>'
-    '<rect x="2" y="2" width="100" height="100" rx="16" fill="none" stroke="#3B506B" stroke-width="4"/>'
+    '<rect x="2" y="2" width="100" height="100" rx="16" fill="none" stroke="#6A82A3" stroke-width="4"/>'
     '</svg>')
 
 
