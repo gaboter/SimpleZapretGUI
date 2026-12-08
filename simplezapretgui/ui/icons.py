@@ -4,10 +4,9 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-from . import logo_data
 
 _P = {
     "power": '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
@@ -83,38 +82,33 @@ def icon(name: str, color: str = "#8A9AAD", active: str | None = None, size: int
     return ic
 
 
-# ---------------------------------------------------------------- логотип
+# ---------------------------------------------------------------- логотип и иконка окна
 LOGO_ON = "#3FD49B"
 LOGO_OFF = "#6B7B8E"
 
 
-def logo_svg(arrow: str = LOGO_ON, background: bool = True) -> bytes:
-    bg = '<rect width="700" height="700" rx="60" fill="#0E141B"/>' if background else ""
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 700" fill="none">{bg}'
-            f'<path d="{logo_data.BLUE}" fill="#4B93D4"/><path d="{logo_data.ARROW}" fill="{arrow}"/>'
-            f'</svg>').encode()
+# Знак приложения: «разделённый пакет» — красная и зелёная половинки (выключено → включено),
+# тёмный фон между ними складывается в букву Z. Макет 104×104, подложка со скруглением 18,
+# у треугольников скруглён только острый угол внутри подложки (радиус 4).
+LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 104 104">'
+    '<defs><clipPath id="p"><rect width="104" height="104" rx="18"/></clipPath></defs>'
+    '<rect width="104" height="104" rx="18" fill="#151D27"/>'
+    '<g clip-path="url(#p)">'
+    '<path d="M0 16 H76.79 A4 4 0 0 1 79.07 23.29 L0 78 Z" fill="#DD4C4C"/>'
+    '<path d="M104 88 H27.21 A4 4 0 0 1 24.93 80.71 L104 26 Z" fill="#3FD49B"/>'
+    '</g></svg>')
 
 
-def logo_pixmap(size: int, arrow: str = LOGO_ON, progress: Optional[float] = None,
-                background: bool = True) -> QPixmap:
-    pm = QPixmap(size, size)
+def logo_pixmap(size: int, dpr: int = 2) -> QPixmap:
+    """Знак приложения: size — логический размер, dpr — плотность (для файла .ico — 1)."""
+    pm = QPixmap(size * dpr, size * dpr)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    QSvgRenderer(QByteArray(logo_svg(arrow, background))).render(p, QRectF(0, 0, size, size))
-    if progress is not None:
-        # полоска прогресса внизу иконки (трей/панель задач)
-        h = max(3.0, size * 0.16)
-        r = QRectF(size * 0.06, size - h - size * 0.04, size * 0.88, h)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 200))
-        p.drawRoundedRect(r.adjusted(-1, -1, 1, 1), h / 2, h / 2)
-        p.setBrush(QColor("#1E2B3A"))
-        p.drawRoundedRect(r, h / 2, h / 2)
-        fill = QRectF(r.left(), r.top(), max(h, r.width() * max(0.0, min(1.0, progress))), h)
-        p.setBrush(QColor("#5AB0FF"))
-        p.drawRoundedRect(fill, h / 2, h / 2)
+    QSvgRenderer(QByteArray(LOGO_SVG.encode())).render(p, QRectF(0, 0, size * dpr, size * dpr))
     p.end()
+    pm.setDevicePixelRatio(dpr)
     return pm
 
 

@@ -5,7 +5,7 @@ import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QMenu, QMessageBox, QPlainTextEdit, QScrollArea,
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QLabel, QMenu, QMessageBox, QPlainTextEdit, QScrollArea,
                                QVBoxLayout, QWidget)
 
 from ...core import log, system, updater, winutil
@@ -173,8 +173,12 @@ class SettingsPage(QWidget):
         c = card()
         l = vbox(margins=(16, 12, 16, 12), spacing=10)
         c.setLayout(l)
-        l.addWidget(label("Версия SimpleZapretGUI", "h2"))
-        l.addWidget(label(f"Установлена {APP_VERSION} · данные в {DATA_ROOT}", "muted", wrap=True))
+        mark = QLabel()
+        mark.setPixmap(icons.logo_pixmap(40))
+        mark.setFixedSize(40, 40)
+        head = vbox(label("Версия SimpleZapretGUI", "h2"),
+                    label(f"Установлена {APP_VERSION} · данные в {DATA_ROOT}", "muted", wrap=True), spacing=2)
+        l.addLayout(hbox(mark, head, spacing=12))
         self.app_upd = button("Проверить обновления", icon=icons.icon("refresh"))
         self.app_upd.clicked.connect(self._check_app_update)
         app_gh = button("SimpleZapretGUI на GitHub", "link", icons.icon("external", theme.ACCENT, size=14),
