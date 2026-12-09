@@ -1,12 +1,13 @@
 """Линейные иконки (SVG), перекрашиваемые под тему, и логотип приложения."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+
+from . import logo_data
 
 
 _P = {
@@ -88,24 +89,23 @@ LOGO_ON = "#3FD49B"
 LOGO_OFF = "#6B7B8E"
 
 
-# Знак приложения: «разделённый пакет» — красная и зелёная половинки (выключено → включено),
-# тёмный фон между ними складывается в букву Z одной толщины, синяя обводка — для любого фона.
-# Нарисован в Figma под каждый размер отдельно (подогнан под пиксели): assets/logo/logo-N.svg.
-LOGO_DIR = Path(__file__).resolve().parent.parent / "assets" / "logo"
-LOGO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+# Логотип приложения (иконка exe и ярлыка, «О программе»): синий знак со стрелкой внутри.
+# Окно, панель задач и трей показывают не его, а свич с состоянием обхода (app_icon).
+def logo_svg(background: bool = True) -> bytes:
+    bg = '<rect width="700" height="700" rx="60" fill="#0E141B"/>' if background else ""
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 700" fill="none">{bg}'
+            f'<path d="{logo_data.BLUE}" fill="#4B93D4"/><path d="{logo_data.ARROW}" fill="{LOGO_ON}"/>'
+            f'</svg>').encode()
 
 
 def logo_pixmap(size: int, dpr: int = 2) -> QPixmap:
-    """Знак приложения: size — логический размер, dpr — плотность (для файла .ico — 1).
-    Берётся макет ровно этого размера, иначе ближайший больший (или 256)."""
+    """Логотип: size — логический размер, dpr — плотность (для файла .ico — 1)."""
     px = size * dpr
-    src = next((n for n in LOGO_SIZES if n >= px), LOGO_SIZES[-1])
     pm = QPixmap(px, px)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setRenderHint(QPainter.SmoothPixmapTransform)
-    QSvgRenderer(str(LOGO_DIR / f"logo-{src}.svg")).render(p, QRectF(0, 0, px, px))
+    QSvgRenderer(QByteArray(logo_svg())).render(p, QRectF(0, 0, px, px))
     p.end()
     pm.setDevicePixelRatio(dpr)
     return pm
